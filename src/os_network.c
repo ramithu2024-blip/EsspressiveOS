@@ -54,6 +54,12 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         if (!sntp_started) {
             esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
             esp_sntp_setservername(0, "pool.ntp.org");
+            // Keep the system wall clock disciplined after the initial
+            // synchronization. ESP-IDF's time()/gettimeofday() clock is
+            // monotonic-backed between SNTP corrections.
+            esp_sntp_setservername(1, "time.google.com");
+            esp_sntp_setservername(2, "time.cloudflare.com");
+            esp_sntp_set_sync_interval(60 * 60 * 1000);
             esp_sntp_init();
             sntp_started = true;
         }
