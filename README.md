@@ -1,5 +1,8 @@
 # Esspressive OS
 
+Release builds and the current OTA partition safety limitation are documented
+in [docs/ota-safety.md](docs/ota-safety.md).
+
 Esspressive OS is an ESP-IDF / FreeRTOS firmware for the ESP32-C3 round
 display board with a 240×240 GC9A01 panel and CST816D touch controller. The
 current firmware provides a clock/date home screen, Wi-Fi provisioning,

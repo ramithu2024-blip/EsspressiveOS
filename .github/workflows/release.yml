@@ -1,0 +1,35 @@
+name: Firmware release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: platformio-${{ runner.os }}-${{ hashFiles('platformio.ini', 'dependencies.lock') }}
+      - run: pip install platformio
+      - run: pio run -e esp32-c3-os
+      - name: Stage firmware and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          cp .pio/build/esp32-c3-os/firmware.bin "release/esspressive-os-${GITHUB_REF_NAME}.bin"
+          cd release
+          sha256sum *.bin > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release/*
+          generate_release_notes: true
