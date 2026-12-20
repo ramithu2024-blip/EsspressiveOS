@@ -199,7 +199,9 @@ static void serial_command_task(void *arg)
 {
     os_config_t *cfg = arg;
     char line[384];
-    printf("\nEsspressive OS serial commands: help | wifi <ssid> <password> | wallpaper <https-url> | manifest <https-url> | status\n");
+    char serial_edit_password[OS_EDIT_PASSWORD_MAX] = {0};
+    bool serial_authorized = !os_config_edit_password_required();
+    printf("\nEsspressive OS serial commands: help | auth <edit-password> | wifi <ssid> <password> | wallpaper <https-url> | manifest <https-url> | status\n");
     while (1) {
         if (!fgets(line, sizeof(line), stdin)) {
             vTaskDelay(pdMS_TO_TICKS(100));
@@ -207,10 +209,21 @@ static void serial_command_task(void *arg)
         }
         line[strcspn(line, "\r\n")] = 0;
         if (!strcmp(line, "help")) {
+            printf("auth <edit-password>  authorize serial settings until reboot\n");
             printf("wifi <ssid> <password>  serial provisioning; saves to NVS\n");
             printf("wallpaper <https-url>   change wallpaper source\nstatus\n");
             printf("manifest <https-url>    change appearance/font manifest\n");
             printf("install <preconfigured|webui|serial>  select provisioning method\n");
+        } else if (!strncmp(line, "auth ", 5)) {
+            serial_authorized = os_config_edit_password_matches(line + 5);
+            if (serial_authorized)
+                strlcpy(serial_edit_password, line + 5, sizeof(serial_edit_password));
+            else serial_edit_password[0] = 0;
+            printf("%s\n", serial_authorized ? "Authorized" : "Authorization failed");
+        } else if ((!strncmp(line, "wifi ", 5) || !strncmp(line, "wallpaper ", 10) ||
+                    !strncmp(line, "manifest ", 9) || !strncmp(line, "install ", 8)) &&
+                   !serial_authorized) {
+            printf("Authorize first with: auth <edit-password>\n");
         } else if (!strncmp(line, "wifi ", 5)) {
             char *ssid = line + 5;
             char *pass = strchr(ssid, ' ');
@@ -223,8 +236,8 @@ static void serial_command_task(void *arg)
             strlcpy(cfg->ssid, ssid, sizeof(cfg->ssid));
             strlcpy(cfg->password, pass, sizeof(cfg->password));
             cfg->install_method = OS_INSTALL_SERIAL;
-            esp_err_t err = os_config_save(cfg);
-            if (err == ESP_OK) err = os_network_apply(cfg);
+            os_config_t next = *cfg;
+            esp_err_t err = os_network_update(cfg, &next, serial_edit_password);
             printf("Wi-Fi configuration %s\n", err == ESP_OK ? "saved; connecting" : "failed");
         } else if (!strncmp(line, "install ", 8)) {
             os_install_method_t method;
@@ -233,7 +246,9 @@ static void serial_command_task(void *arg)
             else if (!strcmp(name, "webui")) method = OS_INSTALL_WEBUI;
             else if (!strcmp(name, "serial")) method = OS_INSTALL_SERIAL;
             else { printf("Use preconfigured, webui, or serial\n"); continue; }
-            esp_err_t err = os_config_set_install_method(cfg, method);
+            os_config_t next = *cfg;
+            next.install_method = method;
+            esp_err_t err = os_network_update(cfg, &next, serial_edit_password);
             printf("Installation method %s\n", err == ESP_OK ? "saved" : "failed");
         } else if (!strncmp(line, "wallpaper ", 10)) {
             const char *url = line + 10;
@@ -242,7 +257,8 @@ static void serial_command_task(void *arg)
                 continue;
             }
             strlcpy(cfg->wallpaper_url, url, sizeof(cfg->wallpaper_url));
-            esp_err_t err = os_config_save(cfg);
+            os_config_t next = *cfg;
+            esp_err_t err = os_network_update(cfg, &next, serial_edit_password);
             if (err == ESP_OK) {
                 printf("Wallpaper URL saved; downloading asynchronously\n");
                 os_wallpaper_start(cfg);
@@ -257,7 +273,8 @@ static void serial_command_task(void *arg)
             }
             strlcpy(cfg->appearance_manifest_url, url,
                     sizeof(cfg->appearance_manifest_url));
-            esp_err_t err = os_config_save(cfg);
+            os_config_t next = *cfg;
+            esp_err_t err = os_network_update(cfg, &next, serial_edit_password);
             if (err == ESP_OK) {
                 os_wallpaper_refresh_appearance(cfg);
                 printf("Manifest URL saved; refreshing appearance\n");

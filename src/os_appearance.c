@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "esp_crt_bundle.h"
+#include "os_asset_hash.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -164,6 +165,14 @@ static bool read_manifest_file(const char *path, char *buf, size_t capacity)
 static bool load_cached_manifest(const char *url)
 {
     static char text[MANIFEST_MAX_BYTES + 1];
+    char expected[65] = {0}, actual[65];
+    FILE *digest = fopen(MANIFEST_PATH ".sha256", "rb");
+    if (digest) {
+        bool digest_ok = fread(expected, 1, 64, digest) == 64 && fgetc(digest) == EOF;
+        fclose(digest);
+        if (!digest_ok || !os_asset_content_id(MANIFEST_PATH, actual, sizeof(actual)) ||
+            memcmp(expected, actual, 64)) return false;
+    }
     os_appearance_t parsed;
     if (!read_manifest_file(MANIFEST_PATH, text, sizeof(text)) ||
         !parse_manifest(text, &parsed)) return false;
@@ -222,6 +231,17 @@ static bool download_manifest(const char *url)
     if (rename(MANIFEST_TEMP, MANIFEST_PATH) != 0) {
         unlink(MANIFEST_TEMP);
         return false;
+    }
+    char digest[65];
+    if (os_asset_content_id(MANIFEST_PATH, digest, sizeof(digest))) {
+        FILE *hash = fopen(MANIFEST_PATH ".sha256.tmp", "wb");
+        if (hash) {
+            bool saved = fwrite(digest, 1, 64, hash) == 64;
+            if (fclose(hash) != 0) saved = false;
+            if (saved) (void)rename(MANIFEST_PATH ".sha256.tmp",
+                                    MANIFEST_PATH ".sha256");
+            else unlink(MANIFEST_PATH ".sha256.tmp");
+        }
     }
     current = parsed;
     strlcpy(current_manifest_url, url, sizeof(current_manifest_url));

@@ -10,6 +10,7 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "os_display.h"
+#include "os_asset_hash.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -102,7 +103,15 @@ static bool read_cache_url(unsigned id, const char *url)
     if (!f) return false;
     size_t n = fread(old, 1, sizeof(old) - 1, f);
     fclose(f);
-    return n == strlen(url) && !memcmp(old, url, n);
+    if (n != strlen(url) || memcmp(old, url, n)) return false;
+    char hash_path[56], expected[65] = {0}, actual[65];
+    snprintf(hash_path, sizeof(hash_path), "%s.sha256", font_paths[id]);
+    f = fopen(hash_path, "rb");
+    if (!f) return true; /* retain pre-digest cache entries */
+    bool valid = fread(expected, 1, 64, f) == 64 && fgetc(f) == EOF;
+    fclose(f);
+    return valid && os_asset_content_id(font_paths[id], actual, sizeof(actual)) &&
+           !memcmp(expected, actual, 64);
 }
 
 static bool load_batch_locked(unsigned id, const os_appearance_face_t *face)
@@ -283,6 +292,21 @@ static bool fetch_batch(unsigned id, const os_appearance_face_t *face)
         rename(url_temp, url_path) != 0) {
         unlink(temp);
         unlink(url_temp);
+        return false;
+    }
+    char digest[65], digest_path[56], digest_temp[60];
+    snprintf(digest_path, sizeof(digest_path), "%s.sha256", font_paths[id]);
+    snprintf(digest_temp, sizeof(digest_temp), "%s.tmp", digest_path);
+    FILE *digest_file = NULL;
+    if (!os_asset_content_id(font_paths[id], digest, sizeof(digest)) ||
+        !(digest_file = fopen(digest_temp, "wb")) ||
+        fwrite(digest, 1, 64, digest_file) != 64) {
+        if (digest_file) fclose(digest_file);
+        unlink(digest_temp);
+        return false;
+    }
+    if (fclose(digest_file) != 0 || rename(digest_temp, digest_path) != 0) {
+        unlink(digest_temp);
         return false;
     }
     active_face = 2;

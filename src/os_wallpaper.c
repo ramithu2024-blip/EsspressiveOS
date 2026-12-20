@@ -14,6 +14,7 @@
 #include "os_font.h"
 #include "os_appearance.h"
 #include "os_network.h"
+#include "os_asset_hash.h"
 #include "jpeg/tjpgd.h"
 
 #define FS "/littlefs"
@@ -22,6 +23,7 @@
 #define SYSTEM_RGB_FILE FS "/system-wallpaper.rgb565be"
 #define SYSTEM_RGB_TEMP SYSTEM_RGB_FILE ".tmp"
 #define URL_FILE FS "/wallpaper.url"
+#define HASH_FILE FS "/wallpaper.sha256"
 #define MAX_JPEG_BYTES (1536 * 1024)
 #define SYSTEM_RGB_BYTES (OS_LCD_W * OS_LCD_H * 2)
 #define FALLBACK 0x18E5 /* Catppuccin Mocha #1e1e2e */
@@ -51,11 +53,21 @@ static bool is_rgb565_wallpaper(const char *url)
 
 static bool remember_cache_url(void)
 {
+    char hash[65];
+    const char *cache_path = is_rgb565_wallpaper(wall_cfg->wallpaper_url) ?
+                             SYSTEM_RGB_FILE : RGB_FILE;
+    if (!os_asset_content_id(cache_path, hash, sizeof(hash))) return false;
     FILE *f = fopen(URL_FILE, "wb");
     if (!f) return false;
     size_t len = strlen(wall_cfg->wallpaper_url);
     bool ok = fwrite(wall_cfg->wallpaper_url, 1, len, f) == len;
     if (fclose(f) != 0) ok = false;
+    f = fopen(HASH_FILE ".tmp", "wb");
+    if (!f) return false;
+    ok = ok && fwrite(hash, 1, 64, f) == 64;
+    if (fclose(f) != 0) ok = false;
+    if (ok && rename(HASH_FILE ".tmp", HASH_FILE) != 0) ok = false;
+    if (!ok) unlink(HASH_FILE ".tmp");
     return ok;
 }
 
@@ -99,8 +111,19 @@ static bool cached_url_matches(void)
     if (!f) return false;
     size_t n = fread(old, 1, sizeof(old)-1, f);
     fclose(f);
-    return n == strlen(wall_cfg->wallpaper_url) &&
-           memcmp(old, wall_cfg->wallpaper_url, n) == 0;
+    if (n != strlen(wall_cfg->wallpaper_url) ||
+        memcmp(old, wall_cfg->wallpaper_url, n) != 0) return false;
+    // Legacy cache entries did not record content identities; keep them usable
+    // and add a digest on the next successful refresh.
+    f = fopen(HASH_FILE, "rb");
+    if (!f) return true;
+    char expected[65] = {0}, actual[65];
+    bool read_ok = fread(expected, 1, 64, f) == 64 && fgetc(f) == EOF;
+    fclose(f);
+    const char *cache_path = is_rgb565_wallpaper(wall_cfg->wallpaper_url) ?
+                             SYSTEM_RGB_FILE : RGB_FILE;
+    return read_ok && os_asset_content_id(cache_path, actual, sizeof(actual)) &&
+           !memcmp(expected, actual, 64);
 }
 
 static esp_err_t download_jpeg(void)

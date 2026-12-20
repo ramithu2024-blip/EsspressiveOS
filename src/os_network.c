@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <time.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -23,6 +24,8 @@ static os_config_t *active_config;
 static volatile bool connected;
 static volatile bool sntp_started;
 static EventGroupHandle_t wifi_events;
+static bool apply_settings(os_config_t *target, const os_config_t *candidate,
+                           const char *edit_password);
 #define WIFI_UP BIT0
 #define WIFI_RETRY BIT1
 
@@ -37,6 +40,8 @@ static const char provision_html[] =
     "Assets repository (OWNER/REPO) <input name='assets_repository' maxlength='95'><br>"
     "Assets branch <input name='assets_branch' maxlength='63'><br>"
     "Manifest override (optional) <input name='manifest' maxlength='255' size='48'><br>"
+    "Edit password (if configured) <input name='edit_password' type='password' maxlength='127'><br>"
+    "Set/change edit password (optional, 8+ chars) <input name='new_edit_password' type='password' maxlength='127'><br>"
     "<button>Save and connect</button></form>";
 
 static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
@@ -67,6 +72,41 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 }
 
 bool os_network_connected(void) { return connected; }
+
+esp_err_t os_network_update(os_config_t *current, const os_config_t *candidate,
+                            const char *edit_password)
+{
+    if (!current || !candidate) return ESP_ERR_INVALID_ARG;
+    if (!apply_settings(current, candidate, edit_password))
+        return os_config_edit_password_required() ? ESP_ERR_INVALID_STATE :
+                                                    ESP_ERR_INVALID_ARG;
+    return ESP_OK;
+}
+
+static bool apply_settings(os_config_t *target, const os_config_t *candidate,
+                           const char *edit_password)
+{
+    if (!target || !candidate ||
+        (os_config_edit_password_required() &&
+         !os_config_edit_password_matches(edit_password)) ||
+        !os_config_valid(candidate)) return false;
+    os_config_t next = *candidate;
+    next.edit_password[0] = 0;
+    if (os_config_save(&next) != ESP_OK) return false;
+    *target = next;
+    setenv("TZ", next.timezone[0] ? next.timezone : "UTC0", 1);
+    tzset();
+    {
+        wifi_config_t sta = {0};
+        strlcpy((char *)sta.sta.ssid, next.ssid, sizeof(sta.sta.ssid));
+        strlcpy((char *)sta.sta.password, next.password, sizeof(sta.sta.password));
+        if (esp_wifi_set_config(WIFI_IF_STA, &sta) == ESP_OK) {
+            (void)esp_wifi_disconnect();
+            if (next.ssid[0]) (void)esp_wifi_connect();
+        }
+    }
+    return true;
+}
 
 esp_err_t os_network_apply(const os_config_t *config)
 {
@@ -99,24 +139,42 @@ static esp_err_t portal_get(httpd_req_t *req)
     return httpd_resp_send(req, provision_html, HTTPD_RESP_USE_STRLEN);
 }
 
-static void form_value(const char *body, const char *key, char *out, size_t cap)
+static bool form_value(const char *body, const char *key, char *out, size_t cap)
 {
-    char needle[24];
-    snprintf(needle, sizeof(needle), "%s=", key);
-    const char *p = strstr(body, needle);
-    if (!p) return;
-    p += strlen(needle);
+    if (!body || !key || !out || !cap) return false;
+    out[0] = 0;
+    const char *p = body;
+    size_t key_len = strlen(key);
+    while (*p) {
+        const char *end = strchr(p, '&');
+        if (!end) end = p + strlen(p);
+        const char *eq = memchr(p, '=', (size_t)(end - p));
+        if (eq && (size_t)(eq - p) == key_len && !memcmp(p, key, key_len)) {
+            p = eq + 1;
+            break;
+        }
+        if (!*end) return true;
+        p = end + 1;
+    }
     size_t n = 0;
-    while (*p && *p != '&' && n + 1 < cap) {
+    while (*p && *p != '&') {
+        if (n + 1 >= cap) return false;
         if (*p == '+') out[n++] = ' ';
         else if (*p == '%' && p[1] && p[2]) {
+            if (!isxdigit((unsigned char)p[1]) || !isxdigit((unsigned char)p[2]))
+                return false;
             char hex[3] = {p[1], p[2], 0};
-            out[n++] = (char)strtoul(hex, NULL, 16);
+            char *tail;
+            unsigned long decoded = strtoul(hex, &tail, 16);
+            if (*tail || decoded == 0) return false;
+            out[n++] = (char)decoded;
             p += 2;
-        } else out[n++] = *p;
+        } else if (*p == '%') return false;
+        else out[n++] = *p;
         ++p;
     }
     out[n] = 0;
+    return true;
 }
 
 static esp_err_t portal_save(httpd_req_t *req)
@@ -139,69 +197,268 @@ static esp_err_t portal_save(httpd_req_t *req)
     strlcpy(old_branch, next.assets_branch, sizeof(old_branch));
     char entered_ssid[OS_WIFI_SSID_MAX] = {0};
     char entered_password[OS_WIFI_PASS_MAX] = {0};
-    form_value(body, "ssid", entered_ssid, sizeof(entered_ssid));
-    form_value(body, "password", entered_password, sizeof(entered_password));
+    char edit_password[OS_EDIT_PASSWORD_MAX] = {0};
+    char new_edit_password[OS_EDIT_PASSWORD_MAX] = {0};
+    if (!form_value(body, "ssid", entered_ssid, sizeof(entered_ssid)) ||
+        !form_value(body, "password", entered_password, sizeof(entered_password)) ||
+        !form_value(body, "edit_password", edit_password, sizeof(edit_password)) ||
+        !form_value(body, "new_edit_password", new_edit_password, sizeof(new_edit_password)))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid form value");
     if (entered_ssid[0]) strlcpy(next.ssid, entered_ssid, sizeof(next.ssid));
     if (entered_password[0]) strlcpy(next.password, entered_password, sizeof(next.password));
     else if (entered_ssid[0] && strcmp(old_ssid, entered_ssid))
         next.password[0] = 0;
     char optional[OS_ASSETS_REPO_MAX];
     optional[0] = 0;
-    form_value(body, "timezone", optional, sizeof(optional));
+    if (!form_value(body, "timezone", optional, sizeof(optional)))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid timezone");
     if (optional[0]) strlcpy(next.timezone, optional, sizeof(next.timezone));
     optional[0] = 0;
-    form_value(body, "assets_repository", optional, sizeof(optional));
+    if (!form_value(body, "assets_repository", optional, sizeof(optional)))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid assets repository");
     if (optional[0]) strlcpy(next.assets_repository, optional,
                              sizeof(next.assets_repository));
     optional[0] = 0;
-    form_value(body, "assets_branch", optional, sizeof(optional));
+    if (!form_value(body, "assets_branch", optional, sizeof(optional)))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid assets branch");
     if (optional[0]) strlcpy(next.assets_branch, optional, sizeof(next.assets_branch));
     char value[512];
     value[0] = 0;
-    form_value(body, "wallpaper", value, sizeof(value));
+    if (!form_value(body, "wallpaper", value, sizeof(value)))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid wallpaper URL");
     if (value[0] && strncmp(value, "https://", 8))
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Wallpaper must use HTTPS");
+    if (strlen(value) >= sizeof(next.wallpaper_url))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Wallpaper URL too long");
     if (value[0]) strlcpy(next.wallpaper_url, value, sizeof(next.wallpaper_url));
     value[0] = 0;
-    form_value(body, "manifest", value, sizeof(value));
+    if (!form_value(body, "manifest", value, sizeof(value)))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid manifest URL");
     if (value[0] && strncmp(value, "https://", 8))
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Manifest must use HTTPS");
+    if (strlen(value) >= sizeof(next.appearance_manifest_url))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Manifest URL too long");
     if (value[0]) strlcpy(next.appearance_manifest_url, value,
                           sizeof(next.appearance_manifest_url));
     else if (strcmp(old_repo, next.assets_repository) ||
              strcmp(old_branch, next.assets_branch))
         strlcpy(next.appearance_manifest_url, OS_DEFAULT_MANIFEST_URL,
                 sizeof(next.appearance_manifest_url));
-    if (!os_config_resolve_assets(&next))
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid assets repository or branch");
-    if (!next.ssid[0]) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "SSID required");
-    if (strlen(next.ssid) > 32 || strlen(next.password) > 64)
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "SSID/password too long");
     next.install_method = OS_INSTALL_WEBUI;
-    esp_err_t err = os_config_save(&next);
-    if (err != ESP_OK) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Save failed");
-    *active_config = next;
-    setenv("TZ", next.timezone, 1);
-    tzset();
-    wifi_config_t sta = {0};
-    strlcpy((char *)sta.sta.ssid, next.ssid, sizeof(sta.sta.ssid));
-    strlcpy((char *)sta.sta.password, next.password, sizeof(sta.sta.password));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
-    esp_wifi_connect();
+    if (new_edit_password[0] &&
+        (strlen(new_edit_password) < 8 ||
+         strlen(new_edit_password) >= sizeof(new_edit_password)))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Edit password rejected");
+    if (!apply_settings(active_config, &next, edit_password))
+        return httpd_resp_send_err(req, os_config_edit_password_required() ?
+            HTTPD_401_UNAUTHORIZED : HTTPD_400_BAD_REQUEST, "Settings rejected");
+    if (new_edit_password[0] &&
+        os_config_set_edit_password(new_edit_password) != ESP_OK)
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Edit password rejected");
+    os_wallpaper_start(active_config);
     os_wallpaper_refresh_appearance(active_config);
     return httpd_resp_sendstr(req, "Saved. Connecting to Wi-Fi; you can close this page.");
+}
+
+static esp_err_t api_settings_get(httpd_req_t *req)
+{
+    const os_config_t *c = active_config;
+    char response[1800];
+    char fields[1400];
+    const char *values[] = {c->ssid, c->wallpaper_url, c->appearance_manifest_url,
+        c->assets_repository, c->assets_branch, c->timezone};
+    const char *names[] = {"ssid", "wallpaper_url", "appearance_manifest_url",
+        "assets_repository", "assets_branch", "timezone"};
+    size_t used = 0;
+    fields[0] = 0;
+    for (size_t i = 0; i < 6; ++i) {
+        int n = snprintf(fields + used, sizeof(fields) - used, "%s\"%s\":\"",
+                         i ? "," : "", names[i]);
+        if (n < 0 || (size_t)n >= sizeof(fields) - used)
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Response too large");
+        used += (size_t)n;
+        for (const unsigned char *p = (const unsigned char *)values[i]; *p; ++p) {
+            const char *escape = *p == '"' ? "\\\"" : *p == '\\' ? "\\\\" :
+                                 *p == '\n' ? "\\n" : *p == '\r' ? "\\r" : NULL;
+            size_t need = escape ? 2 : (*p < 0x20 ? 6 : 1);
+            if (used + need + 2 >= sizeof(fields))
+                return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Response too large");
+            if (escape) { fields[used++] = escape[0]; fields[used++] = escape[1]; }
+            else if (*p < 0x20) { used += (size_t)sprintf(fields + used, "\\u%04x", *p); }
+            else fields[used++] = (char)*p;
+        }
+        fields[used++] = '"';
+        fields[used] = 0;
+    }
+    snprintf(response, sizeof(response),
+        "{\"version\":1,%s,\"edit_password_required\":%s}",
+        fields, os_config_edit_password_required() ? "true" : "false");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, response);
+}
+
+static bool json_string_field(const char *json, const char *key, char *out, size_t cap)
+{
+    char needle[80];
+    if (snprintf(needle, sizeof(needle), "\"%s\"", key) >= (int)sizeof(needle))
+        return false;
+    const char *p = strstr(json, needle);
+    if (!p) return true;
+    const char *before = p;
+    while (before > json && (before[-1] == ' ' || before[-1] == '\t' ||
+           before[-1] == '\r' || before[-1] == '\n')) --before;
+    if (before > json && before[-1] != '{' && before[-1] != ',') return false;
+    p += strlen(needle);
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (*p++ != ':') return false;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    if (*p++ != '"') return false;
+    size_t n = 0;
+    while (*p && *p != '"') {
+        unsigned char c = (unsigned char)*p++;
+        if (c == '\\') {
+            c = (unsigned char)*p++;
+            if (c == 'n') c = '\n';
+            else if (c == 'r') c = '\r';
+            else if (c == 't') c = '\t';
+            else if (c != '"' && c != '\\' && c != '/') return false;
+        }
+        if (c < 0x20 || n + 1 >= cap) return false;
+        out[n++] = (char)c;
+    }
+    if (*p != '"') return false;
+    out[n] = 0;
+    return true;
+}
+
+static const char *json_ws(const char *p)
+{
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    return p;
+}
+
+static const char *json_skip_quoted(const char *p)
+{
+    if (*p++ != '"') return NULL;
+    while (*p) {
+        unsigned char c = (unsigned char)*p++;
+        if (c == '"') return p;
+        if (c < 0x20) return NULL;
+        if (c == '\\') {
+            c = (unsigned char)*p++;
+            if (c == 'u') {
+                for (int i = 0; i < 4; ++i) {
+                    c = (unsigned char)*p++;
+                    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                          (c >= 'A' && c <= 'F'))) return NULL;
+                }
+            } else if (c != '"' && c != '\\' && c != '/' && c != 'b' &&
+                       c != 'f' && c != 'n' && c != 'r' && c != 't') return NULL;
+        }
+    }
+    return NULL;
+}
+
+static bool valid_flat_json_object(const char *json)
+{
+    const char *starts[20];
+    size_t lengths[20], count = 0;
+    const char *p = json_ws(json);
+    if (*p++ != '{') return false;
+    p = json_ws(p);
+    if (*p == '}') return *json_ws(p + 1) == 0;
+    while (*p) {
+        const char *key_start = p;
+        p = json_skip_quoted(p);
+        if (!p) return false;
+        size_t key_len = (size_t)(p - key_start);
+        if (count == sizeof(starts) / sizeof(starts[0])) return false;
+        for (size_t i = 0; i < count; ++i)
+            if (lengths[i] == key_len && !memcmp(starts[i], key_start, key_len))
+                return false;
+        starts[count] = key_start;
+        lengths[count++] = key_len;
+        p = json_ws(p);
+        if (*p++ != ':') return false;
+        p = json_ws(p);
+        p = json_skip_quoted(p);
+        if (!p) return false;
+        p = json_ws(p);
+        if (*p == '}') return *json_ws(p + 1) == 0;
+        if (*p++ != ',') return false;
+        p = json_ws(p);
+    }
+    return false;
+}
+
+static esp_err_t api_settings_put(httpd_req_t *req)
+{
+    char body[2048] = {0};
+    if (req->content_len <= 0 || req->content_len >= (int)sizeof(body))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON body");
+    size_t total = 0;
+    while (total < (size_t)req->content_len) {
+        int got = httpd_req_recv(req, body + total, req->content_len - total);
+        if (got <= 0) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Read failed");
+        total += got;
+    }
+    body[total] = 0;
+    if (!valid_flat_json_object(body)) {
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Expected JSON object");
+    }
+    os_config_t next = *active_config;
+    char edit_password[OS_EDIT_PASSWORD_MAX] = {0};
+    char new_edit_password[OS_EDIT_PASSWORD_MAX] = {0};
+    bool valid =
+        json_string_field(body, "ssid", next.ssid, sizeof(next.ssid)) &&
+        json_string_field(body, "wifi_ssid", next.ssid, sizeof(next.ssid)) &&
+        json_string_field(body, "password", next.password, sizeof(next.password)) &&
+        json_string_field(body, "wifi_password", next.password, sizeof(next.password)) &&
+        json_string_field(body, "wallpaper_url", next.wallpaper_url, sizeof(next.wallpaper_url)) &&
+        json_string_field(body, "wallpaper", next.wallpaper_url, sizeof(next.wallpaper_url)) &&
+        json_string_field(body, "appearance_manifest_url", next.appearance_manifest_url, sizeof(next.appearance_manifest_url)) &&
+        json_string_field(body, "manifest", next.appearance_manifest_url, sizeof(next.appearance_manifest_url)) &&
+        json_string_field(body, "assets_repository", next.assets_repository, sizeof(next.assets_repository)) &&
+        json_string_field(body, "assetsRepository", next.assets_repository, sizeof(next.assets_repository)) &&
+        json_string_field(body, "assets_branch", next.assets_branch, sizeof(next.assets_branch)) &&
+        json_string_field(body, "assetsBranch", next.assets_branch, sizeof(next.assets_branch)) &&
+        json_string_field(body, "timezone", next.timezone, sizeof(next.timezone)) &&
+        json_string_field(body, "edit_password", edit_password, sizeof(edit_password)) &&
+        json_string_field(body, "new_edit_password", new_edit_password, sizeof(new_edit_password));
+    if (!valid) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid setting");
+    if (new_edit_password[0] &&
+        (strlen(new_edit_password) < 8 ||
+         strlen(new_edit_password) >= sizeof(new_edit_password)))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Edit password rejected");
+    if (!os_config_resolve_assets(&next) ||
+        os_network_update(active_config, &next, edit_password) != ESP_OK)
+        return httpd_resp_send_err(req, os_config_edit_password_required() ?
+            HTTPD_401_UNAUTHORIZED : HTTPD_400_BAD_REQUEST, "Settings rejected");
+    if (new_edit_password[0] &&
+        os_config_set_edit_password(new_edit_password) != ESP_OK)
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Edit password rejected");
+    os_wallpaper_start(active_config);
+    os_wallpaper_refresh_appearance(active_config);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
 
 static void start_portal(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_uri_handlers = 4;
+    cfg.max_uri_handlers = 8;
     httpd_handle_t server = NULL;
     if (httpd_start(&server, &cfg) != ESP_OK) return;
     httpd_uri_t get = {.uri = "/", .method = HTTP_GET, .handler = portal_get};
     httpd_uri_t post = {.uri = "/save", .method = HTTP_POST, .handler = portal_save};
+    httpd_uri_t api_get = {.uri = "/api/v1/settings", .method = HTTP_GET, .handler = api_settings_get};
+    httpd_uri_t api_put = {.uri = "/api/v1/settings", .method = HTTP_PUT, .handler = api_settings_put};
     httpd_register_uri_handler(server, &get);
     httpd_register_uri_handler(server, &post);
+    httpd_register_uri_handler(server, &api_get);
+    httpd_register_uri_handler(server, &api_put);
 }
 
 static void dns_portal_task(void *arg)

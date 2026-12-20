@@ -4,11 +4,125 @@
 #include <unistd.h>
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "esp_random.h"
+#include "psa/crypto.h"
 
 #define CONFIG_NAMESPACE "essos"
 #define DEFAULT_ASSETS_REPOSITORY "ramithu2024-blip/EsspressiveOS-assets"
 #define DEFAULT_ASSETS_BRANCH "main"
 #define DEFAULT_TIMEZONE "UTC0"
+#define PASSWORD_SALT_BYTES 16
+#define PASSWORD_HASH_BYTES 32
+#define PASSWORD_ITERATIONS 12000
+
+static bool valid_https_url(const char *url)
+{
+    if (!url || strncmp(url, "https://", 8) || !url[8]) return false;
+    const char *end = strpbrk(url + 8, "/?#");
+    size_t host_len = end ? (size_t)(end - (url + 8)) : strlen(url + 8);
+    if (!host_len || memchr(url + 8, '@', host_len)) return false;
+    for (const unsigned char *p = (const unsigned char *)url; *p; ++p)
+        if (*p <= 0x20 || *p == 0x7f) return false;
+    return true;
+}
+
+static bool valid_timezone(const char *tz)
+{
+    if (!tz || !*tz) return true;
+    if (tz[0] == ':') return false;
+    for (const unsigned char *p = (const unsigned char *)tz; *p; ++p)
+        if (!( (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+               (*p >= '0' && *p <= '9') || strchr("+-:,<>./", *p))) return false;
+    return true;
+}
+
+static bool read_password_record(uint8_t salt[PASSWORD_SALT_BYTES],
+                                 uint8_t digest[PASSWORD_HASH_BYTES])
+{
+    nvs_handle_t nvs;
+    if (nvs_open(CONFIG_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) return false;
+    size_t salt_len = PASSWORD_SALT_BYTES, digest_len = PASSWORD_HASH_BYTES;
+    esp_err_t a = nvs_get_blob(nvs, "edit_salt", salt, &salt_len);
+    esp_err_t b = nvs_get_blob(nvs, "edit_hash", digest, &digest_len);
+    nvs_close(nvs);
+    return a == ESP_OK && b == ESP_OK && salt_len == PASSWORD_SALT_BYTES &&
+           digest_len == PASSWORD_HASH_BYTES;
+}
+
+static bool derive_password(const char *password, const uint8_t salt[PASSWORD_SALT_BYTES],
+                            uint8_t digest[PASSWORD_HASH_BYTES])
+{
+    psa_key_derivation_operation_t op = PSA_KEY_DERIVATION_OPERATION_INIT;
+    psa_status_t st = psa_crypto_init();
+    if (st != PSA_SUCCESS) return false;
+    st = psa_key_derivation_setup(&op, PSA_ALG_PBKDF2_HMAC(PSA_ALG_SHA_256));
+    if (st == PSA_SUCCESS)
+        st = psa_key_derivation_input_bytes(&op, PSA_KEY_DERIVATION_INPUT_SALT,
+                                             salt, PASSWORD_SALT_BYTES);
+    if (st == PSA_SUCCESS)
+        st = psa_key_derivation_input_integer(&op, PSA_KEY_DERIVATION_INPUT_COST,
+                                               PASSWORD_ITERATIONS);
+    if (st == PSA_SUCCESS)
+        st = psa_key_derivation_input_bytes(&op, PSA_KEY_DERIVATION_INPUT_PASSWORD,
+                                             (const uint8_t *)password, strlen(password));
+    if (st == PSA_SUCCESS)
+        st = psa_key_derivation_output_bytes(&op, digest, PASSWORD_HASH_BYTES);
+    psa_key_derivation_abort(&op);
+    return st == PSA_SUCCESS;
+}
+
+bool os_config_edit_password_required(void)
+{
+    nvs_handle_t nvs;
+    if (nvs_open(CONFIG_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) return false;
+    size_t salt_len = 0, digest_len = 0;
+    esp_err_t salt = nvs_get_blob(nvs, "edit_salt", NULL, &salt_len);
+    esp_err_t digest = nvs_get_blob(nvs, "edit_hash", NULL, &digest_len);
+    nvs_close(nvs);
+    return salt != ESP_ERR_NVS_NOT_FOUND || digest != ESP_ERR_NVS_NOT_FOUND;
+}
+
+bool os_config_edit_password_matches(const char *password)
+{
+    uint8_t salt[PASSWORD_SALT_BYTES], expected[PASSWORD_HASH_BYTES], actual[PASSWORD_HASH_BYTES];
+    if (!password || !read_password_record(salt, expected) ||
+        !derive_password(password, salt, actual)) return false;
+    uint8_t diff = 0;
+    for (size_t i = 0; i < sizeof(actual); ++i) diff |= actual[i] ^ expected[i];
+    return diff == 0;
+}
+
+esp_err_t os_config_set_edit_password(const char *password)
+{
+    if (!password || strlen(password) < 8 || strlen(password) >= OS_EDIT_PASSWORD_MAX)
+        return ESP_ERR_INVALID_ARG;
+    uint8_t salt[PASSWORD_SALT_BYTES], digest[PASSWORD_HASH_BYTES];
+    esp_fill_random(salt, sizeof(salt));
+    if (!derive_password(password, salt, digest)) return ESP_FAIL;
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(CONFIG_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) return err;
+    err = nvs_set_blob(nvs, "edit_salt", salt, sizeof(salt));
+    if (err == ESP_OK) err = nvs_set_blob(nvs, "edit_hash", digest, sizeof(digest));
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
+    return err;
+}
+
+bool os_config_valid(const os_config_t *cfg)
+{
+    if (!cfg || strlen(cfg->ssid) >= sizeof(cfg->ssid) ||
+        strlen(cfg->password) >= sizeof(cfg->password) ||
+        strlen(cfg->wallpaper_url) >= sizeof(cfg->wallpaper_url) ||
+        strlen(cfg->appearance_manifest_url) >= sizeof(cfg->appearance_manifest_url) ||
+        strlen(cfg->timezone) >= sizeof(cfg->timezone) ||
+        !valid_timezone(cfg->timezone) ||
+        (cfg->wallpaper_url[0] && !valid_https_url(cfg->wallpaper_url)) ||
+        (cfg->appearance_manifest_url[0] &&
+         !valid_https_url(cfg->appearance_manifest_url))) return false;
+    os_config_t copy = *cfg;
+    return os_config_resolve_assets(&copy);
+}
 
 static bool valid_repo_ref(const char *text, bool repository)
 {
@@ -88,7 +202,7 @@ esp_err_t os_config_load(os_config_t *cfg)
 
 esp_err_t os_config_save(const os_config_t *cfg)
 {
-    if (!cfg) return ESP_ERR_INVALID_ARG;
+    if (!cfg || !os_config_valid(cfg)) return ESP_ERR_INVALID_ARG;
     os_config_t next = *cfg;
     if (!os_config_resolve_assets(&next)) return ESP_ERR_INVALID_ARG;
     nvs_handle_t nvs;
