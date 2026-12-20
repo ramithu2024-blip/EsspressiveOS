@@ -8,7 +8,7 @@
   "properties": {
     "schema": { "const": 1 },
     "wallpaper_url": { "type": "string", "maxLength": 255, "pattern": "^https://" },
-    "font_cache_limit_bytes": { "type": "integer", "minimum": 49152, "maximum": 1572864 },
+    "font_cache_limit_bytes": { "type": "integer", "minimum": 49152, "maximum": 1048576 },
     "clock": { "$ref": "#/$defs/face" },
     "date": { "$ref": "#/$defs/face" }
   },
