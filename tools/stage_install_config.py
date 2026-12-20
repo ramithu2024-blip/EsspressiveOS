@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Stage the ignored root installation config into PlatformIO's LittleFS data."""
+
+from pathlib import Path
+import shutil
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "essos.conf"
+DEST = ROOT / "data" / "essos.conf"
+LIMITS = {
+    "wifi_ssid": 32,
+    "wifi_password": 64,
+    "wallpaper_url": 255,
+    "appearance_manifest_url": 255,
+    "assets_repository": 95,
+    "assets_branch": 63,
+    "timezone": 63,
+}
+METHODS = {"preconfigured", "webui", "serial"}
+
+
+def main() -> int:
+    if not SOURCE.is_file():
+        print("Missing essos.conf. Copy essos.conf.example and set local values.", file=sys.stderr)
+        return 1
+    values = {}
+    for number, line in enumerate(SOURCE.read_text(encoding="utf-8").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        if not sep or key not in {*LIMITS, "installation_method"}:
+            raise ValueError(f"{SOURCE}:{number}: unknown or malformed setting")
+        if key == "installation_method":
+            if value not in METHODS:
+                raise ValueError(f"{SOURCE}:{number}: expected one of {', '.join(sorted(METHODS))}")
+        elif len(value.encode("utf-8")) > LIMITS[key]:
+            raise ValueError(f"{SOURCE}:{number}: {key} exceeds {LIMITS[key]} UTF-8 bytes")
+        elif key == "assets_repository" and (
+            value.count("/") != 1 or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._/" for ch in value)
+        ):
+            raise ValueError(f"{SOURCE}:{number}: assets_repository must be OWNER/REPOSITORY")
+        elif key == "assets_branch" and any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._/" for ch in value):
+            raise ValueError(f"{SOURCE}:{number}: assets_branch contains unsupported characters")
+        elif key == "timezone" and any(ch in value for ch in "\r\n"):
+            raise ValueError(f"{SOURCE}:{number}: invalid timezone")
+        values[key] = value
+    method = values.get("installation_method", "preconfigured")
+    if method == "preconfigured" and values.get("wifi_ssid") in (None, "", "YOUR_WIFI_NAME"):
+        raise ValueError("preconfigured mode requires a real wifi_ssid; replace the example placeholder")
+    if values.get("wifi_password") == "YOUR_WIFI_PASSWORD":
+        raise ValueError("replace the wifi_password example placeholder before staging")
+    DEST.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(SOURCE, DEST)
+    print(f"Staged {SOURCE.name} as {DEST.relative_to(ROOT)} (ignored by Git).")
+    print("Run `pio run -e esp32-c3-os -t uploadfs` to install it.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

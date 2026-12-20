@@ -1,0 +1,12 @@
+# PlatformIO / ESP-IDF generated output
+.pio/
+build/
+managed_components/
+# Per-installation plaintext settings
+/essos.conf
+/data/essos.conf
+/data/essos.conf.tmp
+/tools/__pycache__/
+# editor/build leftovers
+.vscode/
+.idea/

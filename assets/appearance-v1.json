@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "wallpaper_url": "https://raw.githubusercontent.com/ramithu2024-blip/EsspressiveOS-assets/main/storm-240x240-rgb565be.bin",
+  "font_cache_limit_bytes": 1572864,
+  "clock": {
+    "family": "Fantasque Sans Mono",
+    "weight": "Bold",
+    "source": "fonts/FantasqueSansMono-Bold.ttf",
+    "size": 64,
+    "color": "#cdd6f4",
+    "center_x": 120,
+    "baseline_y": 120,
+    "batch_url": "https://raw.githubusercontent.com/OWNER/EsspressiveOS-assets/main/font-clock.bmf"
+  },
+  "date": {
+    "family": "Fantasque Sans Mono",
+    "weight": "Regular",
+    "source": "fonts/FantasqueSansMono-Regular.ttf",
+    "size": 20,
+    "color": "#a6adc8",
+    "center_x": 120,
+    "baseline_y": 174,
+    "batch_url": "https://raw.githubusercontent.com/OWNER/EsspressiveOS-assets/main/font-date.bmf"
+  }
+}

@@ -1,0 +1,278 @@
+#include "os_network.h"
+#include "os_wallpaper.h"
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <time.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+#include "esp_event.h"
+#include "esp_http_server.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_sntp.h"
+#include "esp_wifi.h"
+#include "freertos/event_groups.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+static const char *TAG = "network";
+static os_config_t *active_config;
+static volatile bool connected;
+static volatile bool sntp_started;
+static EventGroupHandle_t wifi_events;
+#define WIFI_UP BIT0
+#define WIFI_RETRY BIT1
+
+static const char provision_html[] =
+    "<!doctype html><meta name='viewport' content='width=device-width'>"
+    "<title>Esspressive OS setup</title><h2>Esspressive OS Wi-Fi</h2>"
+    "<form method='post' action='/save'>"
+    "Network <input name='ssid' maxlength='32'><br>"
+    "Password <input name='password' type='password' maxlength='64'><br>"
+    "Wallpaper URL <input name='wallpaper' size='48'><br>"
+    "Timezone (POSIX TZ) <input name='timezone' maxlength='63'><br>"
+    "Assets repository (OWNER/REPO) <input name='assets_repository' maxlength='95'><br>"
+    "Assets branch <input name='assets_branch' maxlength='63'><br>"
+    "Manifest override (optional) <input name='manifest' maxlength='255' size='48'><br>"
+    "<button>Save and connect</button></form>";
+
+static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        if (active_config->ssid[0]) esp_wifi_connect();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        connected = false;
+        xEventGroupClearBits(wifi_events, WIFI_UP);
+        xEventGroupSetBits(wifi_events, WIFI_RETRY);
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        connected = true;
+        xEventGroupSetBits(wifi_events, WIFI_UP);
+        ESP_LOGI(TAG, "Wi-Fi connected");
+        if (!sntp_started) {
+            esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+            esp_sntp_setservername(0, "pool.ntp.org");
+            esp_sntp_init();
+            sntp_started = true;
+        }
+    }
+}
+
+bool os_network_connected(void) { return connected; }
+
+esp_err_t os_network_apply(const os_config_t *config)
+{
+    if (!config || !config->ssid[0]) return ESP_ERR_INVALID_ARG;
+    *active_config = *config;
+    wifi_config_t sta = {0};
+    strlcpy((char *)sta.sta.ssid, config->ssid, sizeof(sta.sta.ssid));
+    strlcpy((char *)sta.sta.password, config->password, sizeof(sta.sta.password));
+    sta.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &sta);
+    if (err == ESP_OK) {
+        esp_wifi_disconnect();
+        err = esp_wifi_connect();
+    }
+    return err;
+}
+
+static void reconnect_task(void *arg)
+{
+    while (1) {
+        xEventGroupWaitBits(wifi_events, WIFI_RETRY, pdTRUE, pdFALSE, portMAX_DELAY);
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        if (active_config->ssid[0]) (void)esp_wifi_connect();
+    }
+}
+
+static esp_err_t portal_get(httpd_req_t *req)
+{
+    httpd_resp_set_type(req, "text/html");
+    return httpd_resp_send(req, provision_html, HTTPD_RESP_USE_STRLEN);
+}
+
+static void form_value(const char *body, const char *key, char *out, size_t cap)
+{
+    char needle[24];
+    snprintf(needle, sizeof(needle), "%s=", key);
+    const char *p = strstr(body, needle);
+    if (!p) return;
+    p += strlen(needle);
+    size_t n = 0;
+    while (*p && *p != '&' && n + 1 < cap) {
+        if (*p == '+') out[n++] = ' ';
+        else if (*p == '%' && p[1] && p[2]) {
+            char hex[3] = {p[1], p[2], 0};
+            out[n++] = (char)strtoul(hex, NULL, 16);
+            p += 2;
+        } else out[n++] = *p;
+        ++p;
+    }
+    out[n] = 0;
+}
+
+static esp_err_t portal_save(httpd_req_t *req)
+{
+    char body[2048] = {0};
+    if (req->content_len <= 0 || req->content_len >= (int)sizeof(body))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid form");
+    size_t total = 0;
+    while (total < (size_t)req->content_len) {
+        int got = httpd_req_recv(req, body + total, req->content_len - total);
+        if (got <= 0) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Read failed");
+        total += (size_t)got;
+    }
+    body[total] = 0;
+    os_config_t next = *active_config;
+    char old_ssid[OS_WIFI_SSID_MAX];
+    strlcpy(old_ssid, next.ssid, sizeof(old_ssid));
+    char old_repo[OS_ASSETS_REPO_MAX], old_branch[OS_ASSETS_BRANCH_MAX];
+    strlcpy(old_repo, next.assets_repository, sizeof(old_repo));
+    strlcpy(old_branch, next.assets_branch, sizeof(old_branch));
+    char entered_ssid[OS_WIFI_SSID_MAX] = {0};
+    char entered_password[OS_WIFI_PASS_MAX] = {0};
+    form_value(body, "ssid", entered_ssid, sizeof(entered_ssid));
+    form_value(body, "password", entered_password, sizeof(entered_password));
+    if (entered_ssid[0]) strlcpy(next.ssid, entered_ssid, sizeof(next.ssid));
+    if (entered_password[0]) strlcpy(next.password, entered_password, sizeof(next.password));
+    else if (entered_ssid[0] && strcmp(old_ssid, entered_ssid))
+        next.password[0] = 0;
+    char optional[OS_ASSETS_REPO_MAX];
+    optional[0] = 0;
+    form_value(body, "timezone", optional, sizeof(optional));
+    if (optional[0]) strlcpy(next.timezone, optional, sizeof(next.timezone));
+    optional[0] = 0;
+    form_value(body, "assets_repository", optional, sizeof(optional));
+    if (optional[0]) strlcpy(next.assets_repository, optional,
+                             sizeof(next.assets_repository));
+    optional[0] = 0;
+    form_value(body, "assets_branch", optional, sizeof(optional));
+    if (optional[0]) strlcpy(next.assets_branch, optional, sizeof(next.assets_branch));
+    char value[512];
+    value[0] = 0;
+    form_value(body, "wallpaper", value, sizeof(value));
+    if (value[0] && strncmp(value, "https://", 8))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Wallpaper must use HTTPS");
+    if (value[0]) strlcpy(next.wallpaper_url, value, sizeof(next.wallpaper_url));
+    value[0] = 0;
+    form_value(body, "manifest", value, sizeof(value));
+    if (value[0] && strncmp(value, "https://", 8))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Manifest must use HTTPS");
+    if (value[0]) strlcpy(next.appearance_manifest_url, value,
+                          sizeof(next.appearance_manifest_url));
+    else if (strcmp(old_repo, next.assets_repository) ||
+             strcmp(old_branch, next.assets_branch))
+        strlcpy(next.appearance_manifest_url, OS_DEFAULT_MANIFEST_URL,
+                sizeof(next.appearance_manifest_url));
+    if (!os_config_resolve_assets(&next))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid assets repository or branch");
+    if (!next.ssid[0]) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "SSID required");
+    if (strlen(next.ssid) > 32 || strlen(next.password) > 64)
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "SSID/password too long");
+    next.install_method = OS_INSTALL_WEBUI;
+    esp_err_t err = os_config_save(&next);
+    if (err != ESP_OK) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Save failed");
+    *active_config = next;
+    setenv("TZ", next.timezone, 1);
+    tzset();
+    wifi_config_t sta = {0};
+    strlcpy((char *)sta.sta.ssid, next.ssid, sizeof(sta.sta.ssid));
+    strlcpy((char *)sta.sta.password, next.password, sizeof(sta.sta.password));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
+    esp_wifi_connect();
+    os_wallpaper_refresh_appearance(active_config);
+    return httpd_resp_sendstr(req, "Saved. Connecting to Wi-Fi; you can close this page.");
+}
+
+static void start_portal(void)
+{
+    httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
+    cfg.max_uri_handlers = 4;
+    httpd_handle_t server = NULL;
+    if (httpd_start(&server, &cfg) != ESP_OK) return;
+    httpd_uri_t get = {.uri = "/", .method = HTTP_GET, .handler = portal_get};
+    httpd_uri_t post = {.uri = "/save", .method = HTTP_POST, .handler = portal_save};
+    httpd_register_uri_handler(server, &get);
+    httpd_register_uri_handler(server, &post);
+}
+
+static void dns_portal_task(void *arg)
+{
+    int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd < 0) { vTaskDelete(NULL); return; }
+    struct sockaddr_in addr = {.sin_family=AF_INET, .sin_port=htons(53),
+                               .sin_addr.s_addr=htonl(INADDR_ANY)};
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd); vTaskDelete(NULL); return;
+    }
+    uint8_t packet[512];
+    while (1) {
+        struct sockaddr_in peer;
+        socklen_t plen = sizeof(peer);
+        int n = recvfrom(fd, packet, sizeof(packet), 0, (struct sockaddr *)&peer, &plen);
+        if (n < 17) continue;
+        // Reply with 192.168.4.1 for every A query; leave other query types untouched.
+        uint8_t *q = packet + 12;
+        while (q < packet + n && *q) q += *q + 1;
+        if (q + 5 >= packet + n) continue;
+        q += 1;
+        uint16_t type = (q[0] << 8) | q[1];
+        uint16_t klass = (q[2] << 8) | q[3];
+        if (type != 1 || klass != 1) continue;
+        size_t qlen = (size_t)(q + 4 - (packet + 12));
+        packet[2] = 0x81; packet[3] = 0x80;
+        packet[6] = 0; packet[7] = 1; packet[8] = packet[9] = packet[10] = packet[11] = 0;
+        uint8_t *a = packet + 12 + qlen;
+        *a++ = 0xC0; *a++ = 0x0C; *a++ = 0; *a++ = 1; *a++ = 0; *a++ = 1;
+        *a++ = 0; *a++ = 0; *a++ = 0; *a++ = 30; *a++ = 0; *a++ = 4;
+        *a++ = 192; *a++ = 168; *a++ = 4; *a++ = 1;
+        sendto(fd, packet, a - packet, 0, (struct sockaddr *)&peer, plen);
+    }
+}
+
+esp_err_t os_network_start(os_config_t *config)
+{
+    active_config = config;
+    wifi_events = xEventGroupCreate();
+    if (!wifi_events) return ESP_ERR_NO_MEM;
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+    esp_netif_create_default_wifi_sta();
+    esp_netif_create_default_wifi_ap();
+    wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&init));
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
+    wifi_config_t ap = {0};
+    strlcpy((char *)ap.ap.ssid, "EssOS-Setup", sizeof(ap.ap.ssid));
+    ap.ap.ssid_len = strlen((char *)ap.ap.ssid);
+    ap.ap.channel = 1; ap.ap.max_connection = 3; ap.ap.authmode = WIFI_AUTH_OPEN;
+    wifi_config_t sta = {0};
+    // Previous firmware versions may have stored Wi-Fi only in ESP-IDF's
+    // internal Wi-Fi NVS namespace. Recover that configuration before the
+    // explicit empty config below can replace it.
+    if (!config->ssid[0] &&
+        esp_wifi_get_config(WIFI_IF_STA, &sta) == ESP_OK && sta.sta.ssid[0]) {
+        strlcpy(config->ssid, (const char *)sta.sta.ssid, sizeof(config->ssid));
+        strlcpy(config->password, (const char *)sta.sta.password,
+                sizeof(config->password));
+        esp_err_t migrate_err = os_config_save(config);
+        ESP_LOGI(TAG, "migrated prior Wi-Fi NVS credentials to essos namespace (%s)",
+                 esp_err_to_name(migrate_err));
+    }
+    memset(&sta, 0, sizeof(sta));
+    strlcpy((char *)sta.sta.ssid, config->ssid, sizeof(sta.sta.ssid));
+    strlcpy((char *)sta.sta.password, config->password, sizeof(sta.sta.password));
+    sta.sta.threshold.authmode = WIFI_AUTH_OPEN;
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
+    ESP_ERROR_CHECK(esp_wifi_start());
+    start_portal();
+    xTaskCreate(dns_portal_task, "captive_dns", 3072, NULL, 4, NULL);
+    xTaskCreate(reconnect_task, "wifi_retry", 2048, NULL, 4, NULL);
+    if (config->ssid[0]) esp_wifi_connect();
+    return ESP_OK;
+}

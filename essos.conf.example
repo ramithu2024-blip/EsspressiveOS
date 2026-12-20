@@ -1,0 +1,14 @@
+# Copy to essos.conf; this is the local, central installation configuration.
+# Keep the real file private (Git ignores it). Wi-Fi and timezone values in this
+# file override NVS only when explicitly set; omitted keys preserve saved values.
+installation_method=preconfigured
+wifi_ssid=YOUR_WIFI_NAME
+wifi_password=YOUR_WIFI_PASSWORD
+timezone=UTC0
+assets_repository=ramithu2024-blip/EsspressiveOS-assets
+assets_branch=main
+# Optional per-install override; normally the manifest resolves automatically
+# as https://raw.githubusercontent.com/<assets_repository>/<assets_branch>/appearance.json.
+# appearance_manifest_url=https://raw.githubusercontent.com/OWNER/REPOSITORY/main/appearance.json
+# Optional; wallpaper is otherwise selected by appearance.json.
+# wallpaper_url=https://example.com/wallpaper.jpg
