@@ -120,6 +120,8 @@ static bool fetch_icon(const os_appearance_icon_t *icon, uint8_t *dst,
     if (!client) return false;
     esp_err_t err = esp_http_client_open(client, 0);
     if (err != ESP_OK) {
+        ESP_LOGW(TAG, "icon download %s failed to connect (%s)",
+                 icon->name, esp_err_to_name(err));
         esp_http_client_cleanup(client);
         return false;
     }
@@ -127,6 +129,8 @@ static bool fetch_icon(const os_appearance_icon_t *icon, uint8_t *dst,
     int status = esp_http_client_get_status_code(client);
     if (status < 200 || status >= 300 || length <= 0 ||
         (uint64_t)length > capacity) {
+        ESP_LOGW(TAG, "icon download %s rejected HTTP %d length=%lld",
+                 icon->name, status, (long long)length);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
         return false;
@@ -145,8 +149,26 @@ static bool fetch_icon(const os_appearance_icon_t *icon, uint8_t *dst,
     esp_http_client_cleanup(client);
     if (err != ESP_OK || total != (size_t)length ||
         !valid_batch(dst, total, icon->size) || dst[5] != 1 ||
-        record_codepoint(dst + FONT_HEADER_BYTES, dst[4]) != icon->codepoint)
+        record_codepoint(dst + FONT_HEADER_BYTES, dst[4]) != icon->codepoint) {
+        ESP_LOGW(TAG, "icon download %s has invalid BMF data (bytes=%u expected U+%05lX)",
+                 icon->name, (unsigned)total, (unsigned long)icon->codepoint);
         return false;
+    }
+    const uint8_t *record = dst + FONT_HEADER_BYTES;
+    size_t base = record_field_base(dst[4]);
+    size_t bitmap_offset = record_offset(record, dst[4]);
+    size_t bitmap_bytes = record_bytes(record, dst[4]);
+    bool visible = false;
+    for (size_t i = 0; i < bitmap_bytes; ++i)
+        if (dst[bitmap_offset + i]) { visible = true; break; }
+    if (!visible) {
+        ESP_LOGW(TAG, "icon download %s is a blank glyph (U+%05lX)",
+                 icon->name, (unsigned long)icon->codepoint);
+        return false;
+    }
+    ESP_LOGI(TAG, "downloaded icon glyph %s U+%05lX (%u bytes, %ux%u)",
+             icon->name, (unsigned long)icon->codepoint, (unsigned)total,
+             record[base], record[base + 1]);
     *received = total;
     return true;
 }
@@ -167,17 +189,27 @@ static bool cached_icon_matches(const os_appearance_icon_t *icon,
     size_t got = fread(font_blob, 1, sizeof(font_blob), f);
     bool too_large = fgetc(f) != EOF;
     fclose(f);
-    return !too_large && valid_batch(font_blob, got, icon->size) &&
-           font_blob[5] == 1 &&
-           record_codepoint(font_blob + FONT_HEADER_BYTES, font_blob[4]) ==
-               icon->codepoint;
+    if (too_large || !valid_batch(font_blob, got, icon->size) ||
+        font_blob[5] != 1 ||
+        record_codepoint(font_blob + FONT_HEADER_BYTES, font_blob[4]) !=
+            icon->codepoint) return false;
+    const uint8_t *record = font_blob + FONT_HEADER_BYTES;
+    size_t bytes = record_bytes(record, font_blob[4]);
+    size_t offset = record_offset(record, font_blob[4]);
+    for (size_t i = 0; i < bytes; ++i)
+        if (font_blob[offset + i]) return true;
+    return false;
 }
 
 static bool prepare_persistent_icon(const os_appearance_icon_t *icon)
 {
     char path[64], temp[72], url_path[72], url_temp[80];
     if (!icon_path(icon, path, sizeof(path))) return false;
-    if (cached_icon_matches(icon, path)) return true;
+    if (cached_icon_matches(icon, path)) {
+        ESP_LOGI(TAG, "verified cached icon glyph %s U+%05lX",
+                 icon->name, (unsigned long)icon->codepoint);
+        return true;
+    }
     if (snprintf(temp, sizeof(temp), "%s.tmp", path) >= (int)sizeof(temp) ||
         snprintf(url_path, sizeof(url_path), "%s.url", path) >= (int)sizeof(url_path) ||
         snprintf(url_temp, sizeof(url_temp), "%s.tmp", url_path) >= (int)sizeof(url_temp))
@@ -654,9 +686,13 @@ bool os_font_icon_draw(const os_appearance_icon_t *icon, int center_x,
                 icon_pixels[y * width + x] =
                     blend_rgb565(icon_pixels[y * width + x], color, alpha);
         }
-    os_display_blit(gx, gy, width, height, icon_pixels);
+    esp_err_t draw_err = os_display_blit(gx, gy, width, height, icon_pixels);
     xSemaphoreGive(font_mutex);
-    return true;
+    if (draw_err != ESP_OK)
+        ESP_LOGW(TAG, "icon draw %s U+%05lX SPI transfer failed (%s)",
+                 icon->name, (unsigned long)icon->codepoint,
+                 esp_err_to_name(draw_err));
+    return draw_err == ESP_OK;
 }
 
 static uint32_t glyph_codepoint(const uint8_t *r)

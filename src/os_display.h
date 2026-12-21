@@ -9,5 +9,5 @@
 esp_err_t os_display_init(void);
 void os_display_fill(uint16_t color);
 void os_display_rect(int x, int y, int w, int h, uint16_t color);
-void os_display_blit(int x, int y, int w, int h, const uint16_t *pixels);
+esp_err_t os_display_blit(int x, int y, int w, int h, const uint16_t *pixels);
 void os_display_blit_rgb565_be(int x, int y, int w, int h, const uint8_t *pixels);

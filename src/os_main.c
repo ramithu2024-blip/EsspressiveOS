@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -25,6 +26,7 @@ static const char *TAG = "esspressive";
 static void app_worker_task(void *arg);
 static esp_reset_reason_t boot_reset_reason;
 static volatile bool warning_demo_active;
+static volatile bool serial_debug_mode;
 static const uint16_t MOCHA_BASE = 0x18E5;
 static const uint16_t MOCHA_GREEN = 0xA732; /* #a6e3a1 */
 static const uint16_t MOCHA_RED = 0xF455; /* #f38ba8 */
@@ -431,24 +433,50 @@ static void print_time_diagnostics(const os_config_t *cfg)
            local_tm.tm_isdst > 0 ? "active" : "inactive", sync_text);
 }
 
+static bool serial_read_command(char *line, size_t capacity)
+{
+    size_t used = 0;
+    while (1) {
+        unsigned char ch;
+        ssize_t count = read(STDIN_FILENO, &ch, 1);
+        if (count != 1) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            continue;
+        }
+        if (ch == 3) {
+            if (serial_debug_mode) {
+                serial_debug_mode = false;
+                esp_log_level_set("*", ESP_LOG_WARN);
+                puts("\ndebug mode ended (Ctrl+C)");
+            }
+            return false;
+        }
+        if (ch == '\r' || ch == '\n') {
+            if (!used) continue;
+            line[used] = 0;
+            return true;
+        }
+        if (ch == 8 || ch == 127) {
+            if (used) --used;
+            continue;
+        }
+        if (ch >= 0x20 && ch != 0x7f && used + 1 < capacity)
+            line[used++] = (char)ch;
+    }
+}
+
 static void serial_command_task(void *arg)
 {
     os_config_t *cfg = arg;
     char line[384];
     char serial_edit_password[OS_EDIT_PASSWORD_MAX] = {0};
     bool serial_authorized = !os_config_edit_password_required();
-#ifdef ESSOS_DEV_DIAGNOSTICS
-    printf("\nEsspressive OS serial commands: help | auth <edit-password> | wifi <ssid> <password> | wallpaper <https-url> | manifest <https-url> | timezone <IANA-name> | time | status | brownout-demo\n");
-#else
-    printf("\nEsspressive OS serial commands: help | auth <edit-password> | wifi <ssid> <password> | wallpaper <https-url> | manifest <https-url> | timezone <IANA-name> | time | status\n");
-#endif
+    printf("\nEsspressive OS serial commands: help | debug | auth <edit-password> | auth-reset | wifi <ssid> <password> | wallpaper <https-url> | manifest <https-url> | timezone <IANA-name> | time | status\n");
     while (1) {
-        if (!fgets(line, sizeof(line), stdin)) {
-            vTaskDelay(pdMS_TO_TICKS(100));
-            continue;
-        }
-        line[strcspn(line, "\r\n")] = 0;
+        if (!serial_read_command(line, sizeof(line))) continue;
         if (!strcmp(line, "help")) {
+            printf("debug                  stream live INFO logs and performance diagnostics\n");
+            printf("exit                   leave debug mode (Ctrl+C also exits)\n");
             printf("auth <edit-password>  authorize serial settings until reboot\n");
             printf("auth-reset            clear edit-password only (local USB recovery)\n");
             printf("wifi <ssid> <password>  serial provisioning; saves to NVS\n");
@@ -466,6 +494,14 @@ static void serial_command_task(void *arg)
             printf("icon-gallery             show all seven official Nerd Font glyphs\n");
             printf("wifi-reconnect-demo      disconnect briefly and verify automatic reconnect\n");
 #endif
+        } else if (!strcmp(line, "debug")) {
+            serial_debug_mode = true;
+            esp_log_level_set("*", ESP_LOG_INFO);
+            ESP_LOGI(TAG, "debug mode enabled; timestamps and severity are included");
+        } else if (!strcmp(line, "exit") && serial_debug_mode) {
+            serial_debug_mode = false;
+            esp_log_level_set("*", ESP_LOG_WARN);
+            puts("debug mode ended");
         } else if (!strncmp(line, "auth ", 5)) {
             serial_authorized = os_config_edit_password_matches(line + 5);
             if (serial_authorized)
@@ -602,6 +638,8 @@ static void serial_command_task(void *arg)
                 os_display_fill(MOCHA_BASE);
                 bool drawn = prepared &&
                     os_font_icon_draw(&icon, OS_LCD_W / 2, OS_LCD_H / 2, 0xFFFF);
+                ESP_LOGI(TAG, "icon-gallery %s U+%05lX prepared=%d drawn=%d",
+                         names[i], (unsigned long)cps[i], prepared, drawn);
                 printf("icon-gallery %s U+%05lX prepared=%d drawn=%d; inspect display\n",
                        names[i], (unsigned long)cps[i], prepared, drawn);
                 vTaskDelay(pdMS_TO_TICKS(1400));
@@ -640,6 +678,7 @@ static void serial_command_task(void *arg)
 
 void app_main(void)
 {
+    esp_log_level_set("*", ESP_LOG_WARN);
     boot_reset_reason = esp_reset_reason();
     os_time_init();
     ESP_LOGI(TAG, "reset reason: %s (%d)", reset_reason_name(boot_reset_reason),
@@ -708,13 +747,20 @@ static void app_worker_task(void *arg)
     xTaskCreate(serial_command_task, "serial_cmd", 8192, &config, 3, NULL);
     while (1) {
         static unsigned render_count;
+        static int64_t last_debug_metrics;
         if (++render_count % 30 == 0) log_stack_watermark("normal-render");
         int64_t ui_start = esp_timer_get_time();
         if (!icon_gallery_active) render_home(&config);
-        ESP_LOGI(TAG, "home render=%lld us", esp_timer_get_time() - ui_start);
-        ESP_LOGI(TAG, "heap=%u min_heap=%u",
-                 (unsigned)esp_get_free_heap_size(),
-                 (unsigned)esp_get_minimum_free_heap_size());
+        int64_t render_us = esp_timer_get_time() - ui_start;
+        int64_t now_us = esp_timer_get_time();
+        if (serial_debug_mode && now_us - last_debug_metrics >= 5000000) {
+            last_debug_metrics = now_us;
+            ESP_LOGI(TAG, "debug metrics render=%lld us heap=%u min_heap=%u network=%d stack_free=%u",
+                     render_us, (unsigned)esp_get_free_heap_size(),
+                     (unsigned)esp_get_minimum_free_heap_size(),
+                     (int)os_network_status(),
+                     (unsigned)uxTaskGetStackHighWaterMark(NULL));
+        }
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
 }

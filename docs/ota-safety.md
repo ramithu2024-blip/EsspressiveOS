@@ -38,6 +38,13 @@ constants, but documents PureEdDSA verification as not implemented; it cannot
 be treated as a working Ed25519 verifier. Do not use unsigned or checksum-only
 device updates.
 
+There is currently no firmware-upgrade initiation path in the serial shell,
+recovery WebUI, or companion app; those interfaces cannot start an update.
+Any future updater must first require a valid, explicitly configured
+edit-settings password and require the user to create one if absent. Password
+authentication is only an authorization gate: it must not replace, weaken, or
+skip the independent signature, checksum, target, and image validation checks.
+
 ## Release artifacts
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`, builds the

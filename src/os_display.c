@@ -85,31 +85,39 @@ esp_err_t os_display_init(void)
     return ESP_OK;
 }
 
-void os_display_blit(int x, int y, int w, int h, const uint16_t *pixels)
+esp_err_t os_display_blit(int x, int y, int w, int h, const uint16_t *pixels)
 {
-    if (!pixels || w <= 0 || h <= 0 || x < 0 || y < 0 || x + w > OS_LCD_W || y + h > OS_LCD_H) return;
+    if (!pixels || w <= 0 || h <= 0 || x < 0 || y < 0 ||
+        x + w > OS_LCD_W || y + h > OS_LCD_H || !lcd || !display_lock)
+        return ESP_ERR_INVALID_ARG;
     xSemaphoreTake(display_lock, portMAX_DELAY);
     uint8_t win[4] = {x >> 8, x, (x+w-1) >> 8, x+w-1};
-    cmd(0x2A, win, 4);
-    win[0] = y >> 8; win[1] = y; win[2] = (y+h-1) >> 8; win[3] = y+h-1;
-    cmd(0x2B, win, 4);
-    tx(false, (uint8_t[]){0x2C}, 1);
-    gpio_set_level(LCD_DC, 1);
-    spi_device_acquire_bus(lcd, portMAX_DELAY);
-    for (int row = 0; row < h; ++row) {
-        const uint16_t *src = pixels + row * w;
-        for (int col = 0; col < w; ++col) {
-            linebuf[col*2] = src[col] >> 8;
-            linebuf[col*2+1] = src[col] & 0xff;
-        }
-        spi_transaction_t t = {
-            .length = (size_t)w * 16, .tx_buffer = linebuf,
-            .flags = row == h-1 ? 0 : SPI_TRANS_CS_KEEP_ACTIVE,
-        };
-        spi_device_transmit(lcd, &t);
+    esp_err_t err = cmd(0x2A, win, 4);
+    if (err == ESP_OK) {
+        win[0] = y >> 8; win[1] = y; win[2] = (y+h-1) >> 8; win[3] = y+h-1;
+        err = cmd(0x2B, win, 4);
     }
-    spi_device_release_bus(lcd);
+    if (err == ESP_OK) err = tx(false, (uint8_t[]){0x2C}, 1);
+    if (err == ESP_OK) err = gpio_set_level(LCD_DC, 1);
+    if (err == ESP_OK) err = spi_device_acquire_bus(lcd, portMAX_DELAY);
+    if (err == ESP_OK) {
+        for (int row = 0; row < h; ++row) {
+            const uint16_t *src = pixels + row * w;
+            for (int col = 0; col < w; ++col) {
+                linebuf[col*2] = src[col] >> 8;
+                linebuf[col*2+1] = src[col] & 0xff;
+            }
+            spi_transaction_t t = {
+                .length = (size_t)w * 16, .tx_buffer = linebuf,
+                .flags = row == h-1 ? 0 : SPI_TRANS_CS_KEEP_ACTIVE,
+            };
+            err = spi_device_transmit(lcd, &t);
+            if (err != ESP_OK) break;
+        }
+        spi_device_release_bus(lcd);
+    }
     xSemaphoreGive(display_lock);
+    return err;
 }
 
 // Stream already byte-ordered RGB565 (MSB first) straight to SPI. This is
