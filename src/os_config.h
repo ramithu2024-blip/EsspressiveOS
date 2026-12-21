@@ -45,3 +45,4 @@ bool os_config_valid(const os_config_t *cfg);
 bool os_config_edit_password_required(void);
 bool os_config_edit_password_matches(const char *password);
 esp_err_t os_config_set_edit_password(const char *password);
+esp_err_t os_config_clear_edit_password(void);

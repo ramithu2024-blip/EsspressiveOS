@@ -32,6 +32,12 @@ requests once Wi-Fi is configured or edit-password protection is enabled.
 Serial settings changes require `auth <edit-password>` first when password
 protection is enabled.
 
+If the edit password is forgotten, connect to the device's USB serial console
+and run `auth-reset`. This locally clears only the stored edit-password salt and
+hash; Wi-Fi, wallpaper, timezone, clock/date settings, and cached assets are
+preserved. Physical USB access is required. An absent or incomplete password
+record does not enable password protection.
+
 **Transport limitation:** this existing recovery server is HTTP, not TLS.
 Edit-password values are PBKDF2-HMAC-SHA-256 (12,000 iterations, random
 16-byte salt) hashed before NVS storage. API writes are disabled over HTTP;

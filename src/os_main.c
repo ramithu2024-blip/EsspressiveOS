@@ -450,6 +450,7 @@ static void serial_command_task(void *arg)
         line[strcspn(line, "\r\n")] = 0;
         if (!strcmp(line, "help")) {
             printf("auth <edit-password>  authorize serial settings until reboot\n");
+            printf("auth-reset            clear edit-password only (local USB recovery)\n");
             printf("wifi <ssid> <password>  serial provisioning; saves to NVS\n");
             printf("wallpaper <https-url>   change wallpaper source\nstatus\n");
             printf("manifest <https-url>    change appearance/font manifest\n");
@@ -471,6 +472,15 @@ static void serial_command_task(void *arg)
                 strlcpy(serial_edit_password, line + 5, sizeof(serial_edit_password));
             else serial_edit_password[0] = 0;
             printf("%s\n", serial_authorized ? "Authorized" : "Authorization failed");
+        } else if (!strcmp(line, "auth-reset")) {
+            esp_err_t err = os_config_clear_edit_password();
+            if (err == ESP_OK) {
+                serial_authorized = true;
+                serial_edit_password[0] = 0;
+                puts("Edit password cleared; other settings were preserved.");
+            } else {
+                printf("Edit password reset failed: %s\n", esp_err_to_name(err));
+            }
         } else if ((!strncmp(line, "wifi ", 5) || !strncmp(line, "wallpaper ", 10) ||
                     !strncmp(line, "manifest ", 9) || !strncmp(line, "install ", 8) ||
                     !strncmp(line, "timezone ", 9) || !strncmp(line, "clock-format ", 13) ||

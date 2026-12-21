@@ -79,7 +79,8 @@ bool os_config_edit_password_required(void)
     esp_err_t salt = nvs_get_blob(nvs, "edit_salt", NULL, &salt_len);
     esp_err_t digest = nvs_get_blob(nvs, "edit_hash", NULL, &digest_len);
     nvs_close(nvs);
-    return salt != ESP_ERR_NVS_NOT_FOUND || digest != ESP_ERR_NVS_NOT_FOUND;
+    return salt == ESP_OK && digest == ESP_OK &&
+           salt_len == PASSWORD_SALT_BYTES && digest_len == PASSWORD_HASH_BYTES;
 }
 
 bool os_config_edit_password_matches(const char *password)
@@ -104,6 +105,23 @@ esp_err_t os_config_set_edit_password(const char *password)
     if (err != ESP_OK) return err;
     err = nvs_set_blob(nvs, "edit_salt", salt, sizeof(salt));
     if (err == ESP_OK) err = nvs_set_blob(nvs, "edit_hash", digest, sizeof(digest));
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
+    return err;
+}
+
+esp_err_t os_config_clear_edit_password(void)
+{
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(CONFIG_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err != ESP_OK) return err;
+    err = nvs_erase_key(nvs, "edit_salt");
+    if (err == ESP_ERR_NVS_NOT_FOUND) err = ESP_OK;
+    if (err == ESP_OK) {
+        esp_err_t hash_err = nvs_erase_key(nvs, "edit_hash");
+        if (hash_err != ESP_OK && hash_err != ESP_ERR_NVS_NOT_FOUND)
+            err = hash_err;
+    }
     if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
     return err;
