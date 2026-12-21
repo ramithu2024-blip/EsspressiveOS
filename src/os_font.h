@@ -16,5 +16,9 @@ bool os_font_is_ready(unsigned face_id);
 bool os_font_measure(unsigned face_id, const os_appearance_face_t *face,
                      const char *text, os_font_rect_t *bounds);
 bool os_font_draw_buffer(unsigned face_id, const os_appearance_face_t *face,
-                         const char *text, uint16_t *pixels,
-                         const os_font_rect_t *bounds);
+                          const char *text, uint16_t *pixels,
+                          const os_font_rect_t *bounds);
+bool os_font_icon_prepare(const os_appearance_icon_t *icon);
+void os_font_icon_release(const os_appearance_icon_t *icon);
+bool os_font_icon_draw(const os_appearance_icon_t *icon, int center_x,
+                       int center_y, uint16_t color);

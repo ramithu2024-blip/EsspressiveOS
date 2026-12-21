@@ -11,6 +11,7 @@
 #include "esp_log.h"
 #include "os_display.h"
 #include "os_asset_hash.h"
+#include "os_wallpaper.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
@@ -18,6 +19,7 @@
 #define FONT_HEADER_BYTES 12
 #define FONT_RECORD_BYTES 11
 #define FONT_GLYPHS 12
+#define FONT_MAX_GLYPHS 255
 #define FONT_MAX_CACHE_BYTES (1024 * 1024)
 
 static const char *TAG = "font";
@@ -31,6 +33,17 @@ static uint32_t last_access[2];
 static bool face_ready[2];
 static uint8_t active_size;
 static char active_url[OS_APPEARANCE_URL];
+#define ICON_RAM_MAX_BYTES 4096
+static uint8_t transient_icon[ICON_RAM_MAX_BYTES];
+static size_t transient_icon_len;
+static char transient_icon_name[OS_APPEARANCE_ICON_NAME];
+static char transient_icon_url[OS_APPEARANCE_URL];
+static uint16_t icon_pixels[64 * 64];
+static bool valid_batch(const uint8_t *data, size_t len, uint8_t size);
+static uint8_t alpha_at(const uint8_t *bitmap, size_t index);
+static uint16_t blend_rgb565(uint16_t background, uint16_t foreground,
+                             uint8_t alpha);
+static size_t cache_usage(void);
 
 static uint16_t le16(const uint8_t *p)
 {
@@ -41,6 +54,31 @@ static uint32_t le32(const uint8_t *p)
 {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
            (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+static size_t batch_record_size(const uint8_t *data)
+{
+    return data[4] == 1 ? 11 : data[4] == 2 ? 13 : 0;
+}
+
+static uint32_t record_codepoint(const uint8_t *r, uint8_t version)
+{
+    return version == 1 ? le16(r) : le32(r);
+}
+
+static size_t record_field_base(uint8_t version)
+{
+    return version == 1 ? 2 : 4;
+}
+
+static size_t record_offset(const uint8_t *r, uint8_t version)
+{
+    return le16(r + record_field_base(version) + 5);
+}
+
+static size_t record_bytes(const uint8_t *r, uint8_t version)
+{
+    return le16(r + record_field_base(version) + 7);
 }
 
 static uint32_t crc32(const uint8_t *p, size_t len)
@@ -54,45 +92,157 @@ static uint32_t crc32(const uint8_t *p, size_t len)
     return ~crc;
 }
 
-static int glyph_index(uint16_t codepoint)
+static bool persistent_icon_name(const char *name)
 {
-    static const char glyphs[FONT_GLYPHS + 1] = "0123456789:-";
-    for (int i = 0; i < FONT_GLYPHS; ++i)
-        if ((uint8_t)glyphs[i] == codepoint) return i;
-    return -1;
+    return name && (!strcmp(name, "nf-md-wifi_sync") ||
+                    !strcmp(name, "nf-md-wifi_alert") ||
+                    !strcmp(name, "nf-md-wifi_cog"));
 }
 
-static uint32_t crc32_update(uint32_t crc, const uint8_t *p, size_t len)
+static bool icon_path(const os_appearance_icon_t *icon, char *path, size_t cap)
 {
-    while (len--) {
-        crc ^= *p++;
-        for (int bit = 0; bit < 8; ++bit)
-            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    if (!icon || !persistent_icon_name(icon->name)) return false;
+    int n = snprintf(path, cap, "/littlefs/icon-%s.bmf",
+                     icon->name + (strncmp(icon->name, "nf-md-", 6) ? 0 : 6));
+    return n > 0 && (size_t)n < cap;
+}
+
+static bool fetch_icon(const os_appearance_icon_t *icon, uint8_t *dst,
+                       size_t capacity, size_t *received)
+{
+    esp_http_client_config_t cfg = {
+        .url = icon->batch_url,
+        .timeout_ms = 20000,
+        .buffer_size = 512,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) return false;
+    esp_err_t err = esp_http_client_open(client, 0);
+    if (err != ESP_OK) {
+        esp_http_client_cleanup(client);
+        return false;
     }
-    return crc;
+    int64_t length = esp_http_client_fetch_headers(client);
+    int status = esp_http_client_get_status_code(client);
+    if (status < 200 || status >= 300 || length <= 0 ||
+        (uint64_t)length > capacity) {
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return false;
+    }
+    size_t total = 0;
+    while (total < (size_t)length) {
+        int n = esp_http_client_read(client, (char *)dst + total,
+                                     (int)((size_t)length - total));
+        if (n <= 0) {
+            err = ESP_FAIL;
+            break;
+        }
+        total += (size_t)n;
+    }
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    if (err != ESP_OK || total != (size_t)length ||
+        !valid_batch(dst, total, icon->size) || dst[5] != 1 ||
+        record_codepoint(dst + FONT_HEADER_BYTES, dst[4]) != icon->codepoint)
+        return false;
+    *received = total;
+    return true;
+}
+
+static bool cached_icon_matches(const os_appearance_icon_t *icon,
+                                const char *path)
+{
+    char url_path[64], old[OS_APPEARANCE_URL] = {0};
+    if (snprintf(url_path, sizeof(url_path), "%s.url", path) >= (int)sizeof(url_path))
+        return false;
+    FILE *f = fopen(url_path, "rb");
+    if (!f) return false;
+    size_t n = fread(old, 1, sizeof(old) - 1, f);
+    fclose(f);
+    if (n != strlen(icon->batch_url) || memcmp(old, icon->batch_url, n)) return false;
+    f = fopen(path, "rb");
+    if (!f) return false;
+    size_t got = fread(font_blob, 1, sizeof(font_blob), f);
+    bool too_large = fgetc(f) != EOF;
+    fclose(f);
+    return !too_large && valid_batch(font_blob, got, icon->size) &&
+           font_blob[5] == 1 &&
+           record_codepoint(font_blob + FONT_HEADER_BYTES, font_blob[4]) ==
+               icon->codepoint;
+}
+
+static bool prepare_persistent_icon(const os_appearance_icon_t *icon)
+{
+    char path[64], temp[72], url_path[72], url_temp[80];
+    if (!icon_path(icon, path, sizeof(path))) return false;
+    if (cached_icon_matches(icon, path)) return true;
+    if (snprintf(temp, sizeof(temp), "%s.tmp", path) >= (int)sizeof(temp) ||
+        snprintf(url_path, sizeof(url_path), "%s.url", path) >= (int)sizeof(url_path) ||
+        snprintf(url_temp, sizeof(url_temp), "%s.tmp", url_path) >= (int)sizeof(url_temp))
+        return false;
+    size_t bytes = 0;
+    if (!fetch_icon(icon, font_blob, sizeof(font_blob), &bytes)) return false;
+    struct stat old;
+    size_t used = cache_usage();
+    if (stat(path, &old) == 0 && old.st_size > 0) used -= (size_t)old.st_size;
+    if (used + bytes > cache_limit) {
+        ESP_LOGW(TAG, "cache limit prevents persistent icon %s", icon->name);
+        return false;
+    }
+    FILE *f = fopen(temp, "wb");
+    if (!f) return false;
+    bool ok = fwrite(font_blob, 1, bytes, f) == bytes;
+    if (fclose(f) != 0) ok = false;
+    if (!ok) {
+        unlink(temp);
+        return false;
+    }
+    f = fopen(url_temp, "wb");
+    ok = f && fwrite(icon->batch_url, 1, strlen(icon->batch_url), f) ==
+              strlen(icon->batch_url);
+    if (f && fclose(f) != 0) ok = false;
+    if (!ok || rename(temp, path) != 0 || rename(url_temp, url_path) != 0) {
+        unlink(temp);
+        unlink(url_temp);
+        return false;
+    }
+    ESP_LOGI(TAG, "persisted essential icon glyph %s (%u bytes)",
+             icon->name, (unsigned)bytes);
+    return true;
 }
 
 static bool valid_batch(const uint8_t *data, size_t len, uint8_t size)
 {
-    if (len < FONT_HEADER_BYTES + FONT_GLYPHS * FONT_RECORD_BYTES ||
-        len > FONT_MAX_BATCH_BYTES || memcmp(data, "BMF1", 4) ||
-        data[4] != 1 || data[5] != FONT_GLYPHS || le16(data + 6) != size ||
+    if (len < FONT_HEADER_BYTES + FONT_RECORD_BYTES ||
+        len > FONT_MAX_BATCH_BYTES ||
+        (data[4] == 1 ? memcmp(data, "BMF1", 4) :
+         data[4] == 2 ? memcmp(data, "BMF2", 4) : true) ||
+        (data[4] != 1 && data[4] != 2) || !data[5] || le16(data + 6) != size ||
         le32(data + 8) != crc32(data + FONT_HEADER_BYTES, len - FONT_HEADER_BYTES))
         return false;
-    const size_t table_end = FONT_HEADER_BYTES + FONT_GLYPHS * FONT_RECORD_BYTES;
-    uint16_t seen = 0;
-    for (size_t i = 0; i < FONT_GLYPHS; ++i) {
-        const uint8_t *r = data + FONT_HEADER_BYTES + i * FONT_RECORD_BYTES;
-        size_t offset = le16(r + 7), bytes = le16(r + 9);
-        size_t pixels = (size_t)r[2] * r[3];
-        int index = glyph_index(le16(r));
-        if (!r[2] || !r[3] || offset < table_end || offset > len ||
-            bytes > len - offset || bytes != (pixels + 1) / 2 ||
-            index < 0 || (seen & (1u << index)))
+    const size_t count = data[5];
+    const size_t record_size = batch_record_size(data);
+    const size_t table_end = FONT_HEADER_BYTES + count * record_size;
+    if (table_end > len) return false;
+    uint32_t seen[FONT_MAX_GLYPHS];
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t *r = data + FONT_HEADER_BYTES + i * record_size;
+        size_t base = record_field_base(data[4]);
+        size_t offset = record_offset(r, data[4]), bytes = record_bytes(r, data[4]);
+        size_t pixels = (size_t)r[base] * r[base + 1];
+        uint32_t codepoint = record_codepoint(r, data[4]);
+        if (codepoint > 0x10ffff ||
+            (codepoint >= 0xd800 && codepoint <= 0xdfff) ||
+            !r[base] || !r[base + 1] || offset < table_end || offset > len ||
+            bytes > len - offset || bytes != (pixels + 1) / 2)
             return false;
-        seen |= 1u << index;
+        for (size_t j = 0; j < i; ++j)
+            if (seen[j] == codepoint) return false;
+        seen[i] = codepoint;
     }
-    return seen == ((1u << FONT_GLYPHS) - 1);
+    return true;
 }
 
 static bool read_cache_url(unsigned id, const char *url)
@@ -153,6 +303,16 @@ static size_t cache_usage(void)
         if (stat(font_paths[i], &st) == 0 && st.st_size > 0)
             total += (size_t)st.st_size;
     }
+    static const char *icons[] = {
+        "/littlefs/icon-wifi_sync.bmf",
+        "/littlefs/icon-wifi_alert.bmf",
+        "/littlefs/icon-wifi_cog.bmf",
+    };
+    for (size_t i = 0; i < sizeof(icons) / sizeof(icons[0]); ++i) {
+        struct stat st;
+        if (stat(icons[i], &st) == 0 && st.st_size > 0)
+            total += (size_t)st.st_size;
+    }
     return total;
 }
 
@@ -171,37 +331,66 @@ static void evict_lru(unsigned except)
 
 static bool validate_batch_file(const char *path, uint8_t size, size_t len)
 {
-    if (len < FONT_HEADER_BYTES + FONT_GLYPHS * FONT_RECORD_BYTES ||
+    if (len < FONT_HEADER_BYTES + FONT_RECORD_BYTES ||
         len > FONT_MAX_BATCH_BYTES) return false;
-    uint8_t table[FONT_HEADER_BYTES + FONT_GLYPHS * FONT_RECORD_BYTES];
+    uint8_t table[FONT_HEADER_BYTES + FONT_MAX_GLYPHS * 13];
     FILE *f = fopen(path, "rb");
     if (!f) return false;
-    bool ok = fread(table, 1, sizeof(table), f) == sizeof(table);
-    fclose(f);
-    if (!ok || memcmp(table, "BMF1", 4) || table[4] != 1 ||
-        table[5] != FONT_GLYPHS || le16(table + 6) != size) return false;
-    uint16_t seen = 0;
-    for (size_t i = 0; i < FONT_GLYPHS; ++i) {
-        const uint8_t *r = table + FONT_HEADER_BYTES + i * FONT_RECORD_BYTES;
-        size_t offset = le16(r + 7), bytes = le16(r + 9);
-        size_t pixels = (size_t)r[2] * r[3];
-        int index = glyph_index(le16(r));
-        if (!r[2] || !r[3] || offset < sizeof(table) || offset > len ||
-            bytes > len - offset || bytes != (pixels + 1) / 2 ||
-            index < 0 || (seen & (1u << index))) return false;
-        seen |= 1u << index;
+    bool ok = fread(table, 1, FONT_HEADER_BYTES, f) == FONT_HEADER_BYTES;
+    if (!ok || (memcmp(table, "BMF1", 4) && memcmp(table, "BMF2", 4)) ||
+        !batch_record_size(table) || table[4] != (table[3] == '2' ? 2 : 1) ||
+        !table[5] || le16(table + 6) != size) {
+        fclose(f);
+        return false;
     }
-    if (seen != ((1u << FONT_GLYPHS) - 1)) return false;
-    uint32_t crc = 0xFFFFFFFFu;
+    size_t rec_size = batch_record_size(table);
+    size_t count = table[5];
+    size_t table_bytes = FONT_HEADER_BYTES + count * rec_size;
+    if (table_bytes > len ||
+        fread(table + FONT_HEADER_BYTES, 1, table_bytes - FONT_HEADER_BYTES, f) !=
+        table_bytes - FONT_HEADER_BYTES) {
+        fclose(f);
+        return false;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const uint8_t *r = table + FONT_HEADER_BYTES + i * rec_size;
+        size_t base = record_field_base(table[4]);
+        size_t offset = record_offset(r, table[4]);
+        size_t bytes = record_bytes(r, table[4]);
+        size_t pixels = (size_t)r[base] * r[base + 1];
+        uint32_t cp = record_codepoint(r, table[4]);
+        if (!r[base] || !r[base + 1] || offset < table_bytes ||
+            offset > len || bytes > len - offset ||
+            bytes != (pixels + 1) / 2) {
+            fclose(f);
+            return false;
+        }
+        for (size_t j = 0; j < i; ++j) {
+            const uint8_t *previous = table + FONT_HEADER_BYTES + j * rec_size;
+            if (record_codepoint(previous, table[4]) == cp) {
+                fclose(f);
+                return false;
+            }
+        }
+    }
+    if (fseek(f, FONT_HEADER_BYTES, SEEK_SET) != 0) {
+        fclose(f);
+        return false;
+    }
+    uint32_t crc = 0xffffffffu;
     uint8_t block[512];
-    f = fopen(path, "rb");
-    if (!f) return false;
-    if (fseek(f, FONT_HEADER_BYTES, SEEK_SET) != 0) { fclose(f); return false; }
     size_t left = len - FONT_HEADER_BYTES;
     while (left) {
         size_t n = left > sizeof(block) ? sizeof(block) : left;
-        if (fread(block, 1, n, f) != n) { fclose(f); return false; }
-        crc = crc32_update(crc, block, n);
+        if (fread(block, 1, n, f) != n) {
+            fclose(f);
+            return false;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            crc ^= block[i];
+            for (int bit = 0; bit < 8; ++bit)
+                crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+        }
         left -= n;
     }
     fclose(f);
@@ -356,24 +545,165 @@ bool os_font_prepare(const os_appearance_t *appearance)
     face_ready[0] = clock_ok;
     bool date_ok = ensure_batch(1, &appearance->date);
     face_ready[1] = date_ok;
+    for (size_t i = 0; i < os_appearance_icon_count(); ++i) {
+        os_appearance_icon_t icon;
+        if (os_appearance_icon_at(i, &icon) &&
+            persistent_icon_name(icon.name)) {
+            xSemaphoreTake(font_mutex, portMAX_DELAY);
+            bool icon_ok = prepare_persistent_icon(&icon);
+            xSemaphoreGive(font_mutex);
+            if (!icon_ok)
+                ESP_LOGW(TAG, "essential icon %s unavailable; retaining embedded indicator",
+                         icon.name);
+        }
+    }
     ESP_LOGI(TAG, "font batches available: clock=%d date=%d cache=%u/%u",
              clock_ok, date_ok, (unsigned)cache_usage(), (unsigned)cache_limit);
     return clock_ok && date_ok;
 }
 
-static uint8_t glyph_codepoint(const uint8_t *r)
+bool os_font_icon_prepare(const os_appearance_icon_t *icon)
 {
-    return (uint8_t)(le16(r) & 0xff);
+    if (!icon || !font_mutex) return false;
+    xSemaphoreTake(font_mutex, portMAX_DELAY);
+    bool ok;
+    if (persistent_icon_name(icon->name)) {
+        ok = prepare_persistent_icon(icon);
+    } else if (!strcmp(transient_icon_name, icon->name) &&
+               !strcmp(transient_icon_url, icon->batch_url) &&
+               transient_icon_len) {
+        ok = true;
+    } else {
+        size_t bytes = 0;
+        ok = fetch_icon(icon, transient_icon, sizeof(transient_icon), &bytes);
+        if (ok) {
+            transient_icon_len = bytes;
+            strlcpy(transient_icon_name, icon->name, sizeof(transient_icon_name));
+            strlcpy(transient_icon_url, icon->batch_url, sizeof(transient_icon_url));
+        }
+    }
+    xSemaphoreGive(font_mutex);
+    return ok;
 }
 
-static const uint8_t *find_codepoint(uint8_t codepoint)
+void os_font_icon_release(const os_appearance_icon_t *icon)
+{
+    if (!icon || persistent_icon_name(icon->name)) return;
+    if (!font_mutex) return;
+    xSemaphoreTake(font_mutex, portMAX_DELAY);
+    if (!strcmp(transient_icon_name, icon->name)) {
+        memset(transient_icon, 0, transient_icon_len);
+        transient_icon_len = 0;
+        transient_icon_name[0] = transient_icon_url[0] = 0;
+    }
+    xSemaphoreGive(font_mutex);
+}
+
+bool os_font_icon_draw(const os_appearance_icon_t *icon, int center_x,
+                       int center_y, uint16_t color)
+{
+    if (!icon || !font_mutex) return false;
+    xSemaphoreTake(font_mutex, portMAX_DELAY);
+    size_t length = 0;
+    bool ok = false;
+    if (persistent_icon_name(icon->name)) {
+        char path[64];
+        FILE *f = icon_path(icon, path, sizeof(path)) &&
+                  cached_icon_matches(icon, path) ? fopen(path, "rb") : NULL;
+        if (f) {
+            length = fread(font_blob, 1, sizeof(font_blob), f);
+            bool too_large = fgetc(f) != EOF;
+            fclose(f);
+            ok = !too_large && valid_batch(font_blob, length, icon->size) &&
+                 font_blob[5] == 1 &&
+                 record_codepoint(font_blob + FONT_HEADER_BYTES,
+                                  font_blob[4]) == icon->codepoint;
+        }
+    } else if (!strcmp(transient_icon_name, icon->name) &&
+               !strcmp(transient_icon_url, icon->batch_url) && transient_icon_len) {
+        memcpy(font_blob, transient_icon, transient_icon_len);
+        length = transient_icon_len;
+        ok = valid_batch(font_blob, length, icon->size) &&
+             font_blob[5] == 1 &&
+             record_codepoint(font_blob + FONT_HEADER_BYTES,
+                              font_blob[4]) == icon->codepoint;
+    }
+    const uint8_t *r = ok ? font_blob + FONT_HEADER_BYTES : NULL;
+    if (!r) {
+        xSemaphoreGive(font_mutex);
+        return false;
+    }
+    size_t base = r ? record_field_base(font_blob[4]) : 0;
+    int width = r ? r[base] : 0, height = r ? r[base + 1] : 0;
+    int gx = center_x + (int8_t)r[base + 2] - width / 2;
+    int gy = center_y + (int8_t)r[base + 3] - height / 2;
+    if (record_codepoint(r, font_blob[4]) != icon->codepoint ||
+        width > 64 || height > 64 ||
+        gx < 0 || gy < 0 || gx + width > OS_LCD_W || gy + height > OS_LCD_H) {
+        xSemaphoreGive(font_mutex);
+        return false;
+    }
+    if (!os_wallpaper_ready() ||
+        !os_wallpaper_read_region(gx, gy, width, height, icon_pixels))
+        for (int i = 0; i < width * height; ++i) icon_pixels[i] = 0x18E5;
+    const uint8_t *bitmap = font_blob + record_offset(r, font_blob[4]);
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x) {
+            uint8_t alpha = alpha_at(bitmap, (size_t)y * width + x);
+            if (alpha)
+                icon_pixels[y * width + x] =
+                    blend_rgb565(icon_pixels[y * width + x], color, alpha);
+        }
+    os_display_blit(gx, gy, width, height, icon_pixels);
+    xSemaphoreGive(font_mutex);
+    return true;
+}
+
+static uint32_t glyph_codepoint(const uint8_t *r)
+{
+    return record_codepoint(r, font_blob[4]);
+}
+
+static const uint8_t *find_codepoint(uint32_t codepoint)
 {
     const uint8_t *records = font_blob + FONT_HEADER_BYTES;
-    for (size_t i = 0; i < FONT_GLYPHS; ++i) {
-        const uint8_t *r = records + i * FONT_RECORD_BYTES;
+    size_t record_size = batch_record_size(font_blob);
+    for (size_t i = 0; i < font_blob[5]; ++i) {
+        const uint8_t *r = records + i * record_size;
         if (glyph_codepoint(r) == codepoint) return r;
     }
     return NULL;
+}
+
+static bool decode_next(const unsigned char **cursor, uint32_t *codepoint)
+{
+    const unsigned char *p = *cursor;
+    uint32_t value;
+    if (*p < 0x80) value = *p++;
+    else if ((*p & 0xe0) == 0xc0 && p[1] && (p[1] & 0xc0) == 0x80) {
+        value = ((uint32_t)(p[0] & 0x1f) << 6) | (p[1] & 0x3f);
+        p += 2;
+        if (value < 0x80) return false;
+    } else if ((*p & 0xf0) == 0xe0 &&
+               p[1] && p[2] && (p[1] & 0xc0) == 0x80 &&
+               (p[2] & 0xc0) == 0x80) {
+        value = ((uint32_t)(p[0] & 0x0f) << 12) |
+                ((uint32_t)(p[1] & 0x3f) << 6) | (p[2] & 0x3f);
+        p += 3;
+        if (value < 0x800 || (value >= 0xd800 && value <= 0xdfff)) return false;
+    } else if ((*p & 0xf8) == 0xf0 &&
+               p[1] && p[2] && p[3] && (p[1] & 0xc0) == 0x80 &&
+               (p[2] & 0xc0) == 0x80 &&
+               (p[3] & 0xc0) == 0x80) {
+        value = ((uint32_t)(p[0] & 0x07) << 18) |
+                ((uint32_t)(p[1] & 0x3f) << 12) |
+                ((uint32_t)(p[2] & 0x3f) << 6) | (p[3] & 0x3f);
+        p += 4;
+        if (value < 0x10000 || value > 0x10ffff) return false;
+    } else return false;
+    *cursor = p;
+    *codepoint = value;
+    return true;
 }
 
 static bool text_extents(const os_appearance_face_t *face, const char *text,
@@ -382,17 +712,21 @@ static bool text_extents(const os_appearance_face_t *face, const char *text,
     if (!text || !*text || !bounds) return false;
     int advance = 0;
     int left = INT32_MAX, right = INT32_MIN, top = INT32_MAX, bottom = INT32_MIN;
-    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
-        const uint8_t *r = find_codepoint(*p);
+    const unsigned char *p = (const unsigned char *)text;
+    while (*p) {
+        uint32_t cp;
+        if (!decode_next(&p, &cp)) return false;
+        const uint8_t *r = find_codepoint(cp);
         if (!r) return false;
-        int gx = advance + (int8_t)r[4];
-        int gy = (int8_t)r[5];
-        int gr = gx + r[2], gb = gy + r[3];
+        size_t base = record_field_base(font_blob[4]);
+        int gx = advance + (int8_t)r[base + 2];
+        int gy = (int8_t)r[base + 3];
+        int gr = gx + r[base], gb = gy + r[base + 1];
         if (gx < left) left = gx;
         if (gr > right) right = gr;
         if (gy < top) top = gy;
         if (gb > bottom) bottom = gb;
-        advance += r[6];
+        advance += r[base + 4];
     }
     bounds->x = face->center_x - advance / 2 + left;
     bounds->y = face->baseline_y + top;
@@ -445,17 +779,34 @@ bool os_font_draw_buffer(unsigned face_id, const os_appearance_face_t *face,
         return false;
     }
     int total_advance = 0;
-    for (const unsigned char *p = (const unsigned char *)text; *p; ++p)
-        total_advance += find_codepoint(*p)[6];
+    const unsigned char *p = (const unsigned char *)text;
+    while (*p) {
+        uint32_t cp;
+        if (!decode_next(&p, &cp)) {
+            xSemaphoreGive(font_mutex);
+            return false;
+        }
+        const uint8_t *r = find_codepoint(cp);
+        if (!r) {
+            xSemaphoreGive(font_mutex);
+            return false;
+        }
+        total_advance += r[record_field_base(font_blob[4]) + 4];
+    }
     int pen_x = face->center_x - total_advance / 2;
-    for (const unsigned char *p = (const unsigned char *)text; *p; ++p) {
-        const uint8_t *r = find_codepoint(*p);
-        int gx = pen_x + (int8_t)r[4], gy = face->baseline_y + (int8_t)r[5];
-        size_t bitmap_offset = le16(r + 7);
+    p = (const unsigned char *)text;
+    while (*p) {
+        uint32_t cp;
+        (void)decode_next(&p, &cp);
+        const uint8_t *r = find_codepoint(cp);
+        size_t base = record_field_base(font_blob[4]);
+        int gx = pen_x + (int8_t)r[base + 2];
+        int gy = face->baseline_y + (int8_t)r[base + 3];
+        size_t bitmap_offset = record_offset(r, font_blob[4]);
         const uint8_t *bitmap = font_blob + bitmap_offset;
-        for (unsigned y = 0; y < r[3]; ++y) {
-            for (unsigned x = 0; x < r[2]; ++x) {
-                uint8_t alpha = alpha_at(bitmap, (size_t)y * r[2] + x);
+        for (unsigned y = 0; y < r[base + 1]; ++y) {
+            for (unsigned x = 0; x < r[base]; ++x) {
+                uint8_t alpha = alpha_at(bitmap, (size_t)y * r[base] + x);
                 int px = gx + x, py = gy + y;
                 if (!alpha || px < bounds->x || px >= bounds->x + bounds->w ||
                     py < bounds->y || py >= bounds->y + bounds->h) continue;
@@ -463,7 +814,7 @@ bool os_font_draw_buffer(unsigned face_id, const os_appearance_face_t *face,
                 pixels[index] = blend_rgb565(pixels[index], face->color, alpha);
             }
         }
-        pen_x += r[6];
+        pen_x += r[base + 4];
     }
     xSemaphoreGive(font_mutex);
     return true;

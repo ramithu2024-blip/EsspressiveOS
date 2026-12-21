@@ -388,11 +388,13 @@ static void render_cached(void)
 static void wallpaper_task(void *arg)
 {
     wall_config = *(const os_config_t *)arg;
+    ESP_LOGI(TAG, "stack high-water task=%s phase=asset-start min-free=%u bytes",
+             pcTaskGetName(NULL), (unsigned)uxTaskGetStackHighWaterMark(NULL));
     os_appearance_t appearance;
     struct stat info;
     bool system = is_rgb565_wallpaper(wall_config.wallpaper_url);
     const char *cache_path = system ? SYSTEM_RGB_FILE : RGB_FILE;
-    bool cached = cached_url_matches() && stat(cache_path, &info) == 0 &&
+    bool cached = stat(cache_path, &info) == 0 &&
         info.st_size == (system ? SYSTEM_RGB_BYTES :
                          OS_LCD_W * OS_LCD_H * (int)sizeof(uint16_t));
     if (cached) {
@@ -411,9 +413,13 @@ refresh_appearance:
     ESP_LOGI(TAG, "Wi-Fi ready; fetching appearance manifest");
     bool manifest_ok = os_appearance_refresh(&wall_config);
     ESP_LOGI(TAG, "appearance refresh: %s", manifest_ok ? "loaded" : "using current/default");
+    ESP_LOGI(TAG, "stack high-water task=%s phase=manifest-finished min-free=%u bytes",
+             pcTaskGetName(NULL), (unsigned)uxTaskGetStackHighWaterMark(NULL));
     os_appearance_get(&appearance);
     bool fonts_ok = os_font_prepare(&appearance);
     ESP_LOGI(TAG, "font batch preparation: %s", fonts_ok ? "complete" : "recovery font active");
+    ESP_LOGI(TAG, "stack high-water task=%s phase=font-assets-finished min-free=%u bytes",
+             pcTaskGetName(NULL), (unsigned)uxTaskGetStackHighWaterMark(NULL));
     if (appearance_refresh_requested) {
         appearance_refresh_requested = false;
         goto refresh_appearance;

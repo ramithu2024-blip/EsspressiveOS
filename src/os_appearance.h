@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "os_config.h"
@@ -8,6 +9,17 @@
 #define OS_APPEARANCE_FACE_NAME 64
 #define OS_APPEARANCE_WEIGHT 32
 #define OS_APPEARANCE_URL 513
+#define OS_APPEARANCE_ICON_NAME 40
+#define OS_APPEARANCE_ICON_URL 257
+#define OS_APPEARANCE_ICON_MAX 32
+
+typedef struct {
+    char name[OS_APPEARANCE_ICON_NAME];
+    char batch_url[OS_APPEARANCE_ICON_URL];
+    uint32_t codepoint;
+    uint8_t size;
+    bool persistent;
+} os_appearance_icon_t;
 
 typedef struct {
     char family[OS_APPEARANCE_FACE_NAME];
@@ -29,3 +41,6 @@ typedef struct {
 void os_appearance_init(os_config_t *config);
 bool os_appearance_refresh(os_config_t *config);
 void os_appearance_get(os_appearance_t *appearance);
+size_t os_appearance_icon_count(void);
+bool os_appearance_icon_at(size_t index, os_appearance_icon_t *icon);
+bool os_appearance_icon_find(const char *name, os_appearance_icon_t *icon);

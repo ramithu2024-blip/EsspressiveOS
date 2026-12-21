@@ -18,9 +18,11 @@ provisioning page:
   characters). API responses never include Wi-Fi or edit-password values.
 
 Wallpaper and manifest URLs must use HTTPS. Asset repository and branch names
-are validated by firmware before saving. Timezone uses the POSIX `TZ` syntax.
-Invalid values are rejected without updating settings. Settings are stored in
-the existing `essos` NVS namespace; no NVS erase or migration is performed.
+are validated by firmware before saving. `timezone` is a supported IANA name
+(for example `Australia/Sydney`); firmware translates it to POSIX rules and
+applies DST automatically. Invalid or unsupported names are rejected without
+updating settings. Settings are stored in the existing `essos` NVS namespace;
+no NVS erase or partition change is needed.
 Cached wallpaper, manifest, and font assets now use SHA-256 content digests as
 cache integrity/identity sidecars. Existing cache files without a digest remain
 usable and are not erased as part of normal startup or update.

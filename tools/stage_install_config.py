@@ -18,6 +18,19 @@ LIMITS = {
     "timezone": 63,
 }
 METHODS = {"preconfigured", "webui", "serial"}
+TIMEZONES = {
+    "Etc/UTC",
+    "America/Anchorage", "America/Chicago", "America/Denver",
+    "America/Los_Angeles", "America/Mexico_City", "America/New_York",
+    "America/Phoenix", "America/Sao_Paulo", "America/Toronto",
+    "America/Vancouver", "Asia/Bangkok", "Asia/Dubai", "Asia/Hong_Kong",
+    "Asia/Kathmandu", "Asia/Kolkata", "Asia/Seoul", "Asia/Shanghai",
+    "Asia/Singapore", "Asia/Tokyo", "Australia/Adelaide",
+    "Australia/Brisbane", "Australia/Perth", "Australia/Sydney",
+    "Europe/Berlin", "Europe/Dublin", "Europe/Helsinki", "Europe/London",
+    "Europe/Moscow", "Europe/Paris", "Europe/Reykjavik",
+    "Africa/Johannesburg", "Pacific/Auckland", "Pacific/Honolulu",
+}
 
 
 def main() -> int:
@@ -43,8 +56,11 @@ def main() -> int:
             raise ValueError(f"{SOURCE}:{number}: assets_repository must be OWNER/REPOSITORY")
         elif key == "assets_branch" and any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._/" for ch in value):
             raise ValueError(f"{SOURCE}:{number}: assets_branch contains unsupported characters")
-        elif key == "timezone" and any(ch in value for ch in "\r\n"):
-            raise ValueError(f"{SOURCE}:{number}: invalid timezone")
+        elif key == "timezone" and value not in TIMEZONES:
+            raise ValueError(
+                f"{SOURCE}:{number}: unsupported IANA timezone; choose one of "
+                + ", ".join(sorted(TIMEZONES))
+            )
         values[key] = value
     method = values.get("installation_method", "preconfigured")
     if method == "preconfigured" and values.get("wifi_ssid") in (None, "", "YOUR_WIFI_NAME"):

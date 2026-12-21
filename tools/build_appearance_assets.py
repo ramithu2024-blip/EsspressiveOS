@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Build BMF1 4-bit glyph batches referenced by an appearance manifest."""
+"""Build compact antialiased BMF1 text and Nerd Font icon glyph batches."""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import struct
@@ -10,18 +11,40 @@ import zlib
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
+from fontTools.ttLib import TTFont
 
 CHARS = "0123456789:-"
-HEADER = struct.Struct("<4sBBHI")       # 12 bytes
-RECORD = struct.Struct("<HBBbbBHH")     # 11 bytes
+NERD_GLYPHS = {
+    "nf-md-wifi": 0xF05A9,
+    "nf-md-wifi_lock": 0xF16BF,
+    "nf-md-wifi_lock_open": 0xF16C0,
+    "nf-md-wifi_cog": 0xF16BE,
+    "nf-md-wifi_alert": 0xF16B5,
+    "nf-md-wifi_sync": 0xF16C7,
+    "nf-md-connection": 0xF1616,
+}
+FALLBACK_ICON_FONT = Path("/usr/share/fonts/TTF/FantasqueSansMNerdFontMono-Regular.ttf")
+HEADER = struct.Struct("<4sBBHI")       # 12 bytes; BMF2 widens codepoints
+RECORD_V1 = struct.Struct("<HBBbbBHH")  # 11 bytes
+RECORD_V2 = struct.Struct("<IBBbbBHH")  # 13 bytes
 
 
-def make_batch(source: Path, size: int) -> bytes:
+def coverage(source: Path) -> set[int]:
+    font = TTFont(source, lazy=True)
+    try:
+        return set().union(*(set(table.cmap) for table in font["cmap"].tables))
+    finally:
+        font.close()
+
+
+def make_batch(source: Path, size: int, glyphs: str = CHARS) -> bytes:
     face = ImageFont.truetype(str(source), size)
+    version = 2 if any(ord(ch) > 0xffff for ch in glyphs) else 1
+    record = RECORD_V2 if version == 2 else RECORD_V1
     records = bytearray()
     bitmaps = bytearray()
-    cursor = HEADER.size + len(CHARS) * RECORD.size
-    for ch in CHARS:
+    cursor = HEADER.size + len(glyphs) * record.size
+    for ch in glyphs:
         x0, y0, x1, y1 = face.getbbox(ch, anchor="ls")
         width, height = max(1, x1 - x0), max(1, y1 - y0)
         mask = Image.new("L", (width, height), 0)
@@ -35,32 +58,83 @@ def make_batch(source: Path, size: int) -> bytes:
             raise ValueError(f"glyph metrics out of range for {ch!r} at {size}px")
         if cursor + len(packed) > 0xffff:
             raise ValueError("BMF1 offsets exceed 16-bit range")
-        records.extend(RECORD.pack(ord(ch), width, height, x0, y0, advance, cursor, len(packed)))
+        records.extend(record.pack(ord(ch), width, height, x0, y0, advance, cursor, len(packed)))
         bitmaps.extend(packed)
         cursor += len(packed)
     body = bytes(records + bitmaps)
-    return HEADER.pack(b"BMF1", 1, len(CHARS), size, zlib.crc32(body) & 0xffffffff) + body
+    if len(glyphs) > 255:
+        raise ValueError("BMF1 batches support at most 255 glyphs")
+    return HEADER.pack(b"BMF2" if version == 2 else b"BMF1", version, len(glyphs), size,
+                       zlib.crc32(body) & 0xffffffff) + body
 
 
-def build(manifest_path: Path, output: Path) -> None:
+def resolve_font(manifest_path: Path, value: str) -> Path:
+    source = Path(value)
+    source = source if source.is_absolute() else manifest_path.parent / source
+    if not source.is_file():
+        raise FileNotFoundError(f"font source not found: {source}")
+    return source
+
+
+def build(manifest_path: Path, output: Path,
+          fallback_icon_font: Path = FALLBACK_ICON_FONT) -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if manifest.get("schema") != 1:
         raise ValueError("Expected manifest schema 1")
     output.mkdir(parents=True, exist_ok=True)
     for name in ("clock", "date"):
         spec = manifest[name]
-        # A source file can be supplied as a local path, or a URL. URL resources are
-        # fetched only when explicitly named by the user in their manifest.
-        source = Path(spec["source"])
-        if source.is_absolute() or (manifest_path.parent / source).is_file():
-            source = source if source.is_absolute() else manifest_path.parent / source
-        else:
-            raise FileNotFoundError(f"{name}.source must name a local font file: {source}")
+        source = resolve_font(manifest_path, spec["source"])
         (output / f"font-{name}.bmf").write_bytes(make_batch(source, spec["size"]))
+
+    icons = manifest.get("icons", {})
+    requested = {**{name: {"codepoint": cp, "size": 20, "persistent": name in
+                           {"nf-md-wifi_sync", "nf-md-wifi_alert", "nf-md-wifi_cog"}}
+                  for name, cp in NERD_GLYPHS.items()}, **icons}
+    text_sources = [resolve_font(manifest_path, manifest[n]["source"])
+                    for n in ("clock", "date")]
+    override = manifest.get("icon_font")
+    icon_source = resolve_font(manifest_path, override) if override else None
+    all_needed = {int(item["codepoint"]) for item in requested.values()}
+    if icon_source is None and any(not all_needed <= coverage(path) for path in text_sources):
+        if not fallback_icon_font.is_file():
+            raise FileNotFoundError(
+                "selected text font lacks required Nerd Font glyphs and the "
+                f"FantasqueSansM Nerd Font fallback is unavailable: {fallback_icon_font}")
+        icon_source = fallback_icon_font
+    if icon_source is None:
+        icon_source = text_sources[0]
+    missing = all_needed - coverage(icon_source)
+    if missing:
+        raise ValueError(f"icon font lacks required Nerd Font codepoints: "
+                         + ", ".join(f"U+{cp:04X}" for cp in sorted(missing)))
+    icon_files = {}
+    for name, item in requested.items():
+        cp = int(item["codepoint"])
+        size = int(item.get("size", 20))
+        batch = make_batch(icon_source, size, chr(cp))
+        filename = f"icon-{name}-{hashlib.sha256(batch).hexdigest()}.bmf"
+        (output / filename).write_bytes(batch)
+        icon_files[name] = filename
     published = dict(manifest)
     for name in ("clock", "date"):
         published[name] = {key: value for key, value in manifest[name].items() if key != "source"}
         published[name]["batch_url"] = f"font-{name}.bmf"
+    published["icons"] = {
+        name: {
+            "codepoint": int(item["codepoint"]),
+            "size": int(item.get("size", 20)),
+            "batch_url": icon_files[name],
+            "persistent": bool(item.get("persistent", name in
+                               {"nf-md-wifi_sync", "nf-md-wifi_alert", "nf-md-wifi_cog"})),
+        }
+        for name, item in requested.items()
+    }
+    published["icon_font"] = (
+        "explicit icon-font override" if override else
+        "selected text font" if icon_source in text_sources else
+        "FantasqueSansM Nerd Font fallback"
+    )
     (output / "appearance-v1.json").write_text(json.dumps(published, indent=2) + "\n", encoding="utf-8")
 
 
@@ -68,8 +142,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--output", type=Path, default=Path("generated-appearance"))
+    parser.add_argument("--fallback-icon-font", type=Path, default=FALLBACK_ICON_FONT)
     args = parser.parse_args()
-    build(args.manifest, args.output)
+    build(args.manifest, args.output, args.fallback_icon_font)
 
 
 if __name__ == "__main__":

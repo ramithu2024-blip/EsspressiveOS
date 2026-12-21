@@ -10,7 +10,23 @@
     "wallpaper_url": { "type": "string", "maxLength": 255, "pattern": "^https://" },
     "font_cache_limit_bytes": { "type": "integer", "minimum": 49152, "maximum": 1048576 },
     "clock": { "$ref": "#/$defs/face" },
-    "date": { "$ref": "#/$defs/face" }
+    "date": { "$ref": "#/$defs/face" },
+    "icon_font": { "type": "string", "minLength": 1, "maxLength": 255 },
+    "icons": {
+      "type": "object",
+      "maxProperties": 32,
+      "additionalProperties": {
+        "type": "object",
+        "required": ["codepoint", "size", "batch_url", "persistent"],
+        "properties": {
+          "codepoint": { "type": "integer", "minimum": 32, "maximum": 1114111 },
+          "size": { "type": "integer", "minimum": 1, "maximum": 64 },
+          "batch_url": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^https://" },
+          "persistent": { "type": "boolean" }
+        },
+        "additionalProperties": false
+      }
+    }
   },
   "$defs": {
     "face": {

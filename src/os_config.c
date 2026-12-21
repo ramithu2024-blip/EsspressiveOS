@@ -6,11 +6,12 @@
 #include "nvs_flash.h"
 #include "esp_random.h"
 #include "psa/crypto.h"
+#include "os_timezone.h"
 
 #define CONFIG_NAMESPACE "essos"
 #define DEFAULT_ASSETS_REPOSITORY "ramithu2024-blip/EsspressiveOS-assets"
 #define DEFAULT_ASSETS_BRANCH "main"
-#define DEFAULT_TIMEZONE "UTC0"
+#define DEFAULT_TIMEZONE "Etc/UTC"
 #define PASSWORD_SALT_BYTES 16
 #define PASSWORD_HASH_BYTES 32
 #define PASSWORD_ITERATIONS 12000
@@ -23,16 +24,6 @@ static bool valid_https_url(const char *url)
     if (!host_len || memchr(url + 8, '@', host_len)) return false;
     for (const unsigned char *p = (const unsigned char *)url; *p; ++p)
         if (*p <= 0x20 || *p == 0x7f) return false;
-    return true;
-}
-
-static bool valid_timezone(const char *tz)
-{
-    if (!tz || !*tz) return true;
-    if (tz[0] == ':') return false;
-    for (const unsigned char *p = (const unsigned char *)tz; *p; ++p)
-        if (!( (*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
-               (*p >= '0' && *p <= '9') || strchr("+-:,<>./", *p))) return false;
     return true;
 }
 
@@ -116,7 +107,7 @@ bool os_config_valid(const os_config_t *cfg)
         strlen(cfg->wallpaper_url) >= sizeof(cfg->wallpaper_url) ||
         strlen(cfg->appearance_manifest_url) >= sizeof(cfg->appearance_manifest_url) ||
         strlen(cfg->timezone) >= sizeof(cfg->timezone) ||
-        !valid_timezone(cfg->timezone) ||
+        !os_timezone_find(cfg->timezone) ||
         (cfg->wallpaper_url[0] && !valid_https_url(cfg->wallpaper_url)) ||
         (cfg->appearance_manifest_url[0] &&
          !valid_https_url(cfg->appearance_manifest_url))) return false;
@@ -188,6 +179,8 @@ esp_err_t os_config_load(os_config_t *cfg)
     (void)nvs_get_str(nvs, "assets_branch", cfg->assets_branch, &n);
     n = sizeof(cfg->timezone);
     (void)nvs_get_str(nvs, "timezone", cfg->timezone, &n);
+    if (!strcmp(cfg->timezone, "UTC0") || !os_timezone_find(cfg->timezone))
+        strlcpy(cfg->timezone, DEFAULT_TIMEZONE, sizeof(cfg->timezone));
     uint8_t method = OS_INSTALL_PRECONFIGURED;
     if (nvs_get_u8(nvs, "install", &method) == ESP_OK && method <= OS_INSTALL_SERIAL)
         cfg->install_method = (os_install_method_t)method;

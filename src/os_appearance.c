@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 
 #define MANIFEST_PATH "/littlefs/appearance.json"
 #define MANIFEST_TEMP MANIFEST_PATH ".tmp"
@@ -21,6 +22,11 @@
 
 static const char *TAG = "appearance";
 static os_appearance_t current;
+static os_appearance_icon_t current_icons[OS_APPEARANCE_ICON_MAX];
+static os_appearance_icon_t pending_icons[OS_APPEARANCE_ICON_MAX];
+static size_t current_icon_count;
+static size_t pending_icon_count;
+static SemaphoreHandle_t icon_mutex;
 static char current_manifest_url[OS_MANIFEST_URL_MAX];
 
 static const char *skip_space(const char *p)
@@ -99,6 +105,71 @@ static bool json_uint(const char *begin, const char *end, const char *key,
     return true;
 }
 
+static bool parse_icons(const char *json, const char *root_end)
+{
+    const char *end = NULL;
+    const char *p = object_for(json, "icons", &end);
+    pending_icon_count = 0;
+    if (!p) return true;
+    while (p < end) {
+        p = skip_space(p);
+        while (p < end && (*p == ',' || *p == ':')) p = skip_space(p + 1);
+        if (p >= end || *p == '}') break;
+        if (*p != '"') return false;
+        char name[OS_APPEARANCE_ICON_NAME];
+        size_t n = 0;
+        for (++p; p < end && *p != '"'; ++p) {
+            if (*p == '\\' || (unsigned char)*p < 0x21 ||
+                n + 1 >= sizeof(name)) return false;
+            name[n++] = *p;
+        }
+        if (p >= end || *p != '"') return false;
+        name[n] = 0;
+        p = skip_space(p + 1);
+        if (*p++ != ':') return false;
+        p = skip_space(p);
+        if (*p++ != '{' || pending_icon_count >= OS_APPEARANCE_ICON_MAX)
+            return false;
+        const char *begin = p;
+        unsigned depth = 1;
+        bool quoted = false, escaped = false;
+        for (; p < end && depth; ++p) {
+            if (quoted) {
+                if (escaped) escaped = false;
+                else if (*p == '\\') escaped = true;
+                else if (*p == '"') quoted = false;
+            } else if (*p == '"') quoted = true;
+            else if (*p == '{') ++depth;
+            else if (*p == '}') --depth;
+        }
+        if (depth || p == begin) return false;
+        const char *item_end = p - 1;
+        os_appearance_icon_t *icon = &pending_icons[pending_icon_count];
+        memset(icon, 0, sizeof(*icon));
+        strlcpy(icon->name, name, sizeof(icon->name));
+        uint32_t cp, size;
+        if (!json_uint(begin, item_end, "codepoint", 0x20, 0x10ffff, &cp) ||
+            (cp >= 0xd800 && cp <= 0xdfff) ||
+            !json_uint(begin, item_end, "size", 1, 64, &size) ||
+            !json_string(begin, item_end, "batch_url", icon->batch_url,
+                         sizeof(icon->batch_url), false) ||
+            strncmp(icon->batch_url, "https://", 8)) return false;
+        const char *persistent = value_for(begin, item_end, "persistent");
+        if (!persistent || (*persistent != 't' && *persistent != 'f')) return false;
+        icon->persistent = *persistent == 't';
+        bool required_persistent =
+            !strcmp(name, "nf-md-wifi_sync") ||
+            !strcmp(name, "nf-md-wifi_alert") ||
+            !strcmp(name, "nf-md-wifi_cog");
+        if (icon->persistent != required_persistent) return false;
+        icon->codepoint = cp;
+        icon->size = (uint8_t)size;
+        ++pending_icon_count;
+    }
+    (void)root_end;
+    return true;
+}
+
 static bool parse_color(const char *text, uint16_t *color)
 {
     if (strlen(text) != 7 || text[0] != '#') return false;
@@ -137,6 +208,7 @@ static bool parse_manifest(const char *json, os_appearance_t *out)
     const char *clock_end, *date_end, *clock = object_for(json, "clock", &clock_end);
     const char *date = object_for(json, "date", &date_end);
     memset(out, 0, sizeof(*out));
+    current_icon_count = 0;
     if (!clock || !date ||
         !json_uint(json, root_end, "schema", 1, 1, &version) ||
         !json_uint(json, root_end, "font_cache_limit_bytes",
@@ -145,7 +217,19 @@ static bool parse_manifest(const char *json, os_appearance_t *out)
                      sizeof(out->wallpaper_url), true) ||
         (out->wallpaper_url[0] && strncmp(out->wallpaper_url, "https://", 8)) ||
         !parse_face(clock, clock_end, &out->clock) ||
-        !parse_face(date, date_end, &out->date)) return false;
+        !parse_face(date, date_end, &out->date) ||
+        !parse_icons(json, root_end)) return false;
+    if (icon_mutex) {
+        xSemaphoreTake(icon_mutex, portMAX_DELAY);
+        memcpy(current_icons, pending_icons,
+               pending_icon_count * sizeof(current_icons[0]));
+        current_icon_count = pending_icon_count;
+        xSemaphoreGive(icon_mutex);
+    } else {
+        memcpy(current_icons, pending_icons,
+               pending_icon_count * sizeof(current_icons[0]));
+        current_icon_count = pending_icon_count;
+    }
     out->font_cache_limit_bytes = cache_limit;
     return true;
 }
@@ -252,6 +336,7 @@ static bool download_manifest(const char *url)
 void os_appearance_init(os_config_t *config)
 {
     if (!config) return;
+    if (!icon_mutex) icon_mutex = xSemaphoreCreateMutex();
     memset(&current, 0, sizeof(current));
     strlcpy(current.wallpaper_url, config->wallpaper_url, sizeof(current.wallpaper_url));
     current.font_cache_limit_bytes = 128 * 1024;
@@ -278,4 +363,37 @@ bool os_appearance_refresh(os_config_t *config)
 void os_appearance_get(os_appearance_t *appearance)
 {
     if (appearance) *appearance = current;
+}
+
+size_t os_appearance_icon_count(void)
+{
+    if (icon_mutex) xSemaphoreTake(icon_mutex, portMAX_DELAY);
+    size_t count = current_icon_count;
+    if (icon_mutex) xSemaphoreGive(icon_mutex);
+    return count;
+}
+
+bool os_appearance_icon_at(size_t index, os_appearance_icon_t *icon)
+{
+    if (!icon) return false;
+    if (icon_mutex) xSemaphoreTake(icon_mutex, portMAX_DELAY);
+    bool found = index < current_icon_count;
+    if (found) *icon = current_icons[index];
+    if (icon_mutex) xSemaphoreGive(icon_mutex);
+    return found;
+}
+
+bool os_appearance_icon_find(const char *name, os_appearance_icon_t *icon)
+{
+    if (!name || !icon) return false;
+    if (icon_mutex) xSemaphoreTake(icon_mutex, portMAX_DELAY);
+    bool found = false;
+    for (size_t i = 0; i < current_icon_count; ++i)
+        if (!strcmp(current_icons[i].name, name)) {
+            *icon = current_icons[i];
+            found = true;
+            break;
+        }
+    if (icon_mutex) xSemaphoreGive(icon_mutex);
+    return found;
 }

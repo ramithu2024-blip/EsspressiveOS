@@ -18,10 +18,13 @@
 #include "freertos/event_groups.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "os_time.h"
+#include "os_timezone.h"
 
 static const char *TAG = "network";
 static os_config_t *active_config;
 static volatile bool connected;
+static volatile os_network_status_t network_status;
 static volatile bool sntp_started;
 static EventGroupHandle_t wifi_events;
 static bool apply_settings(os_config_t *target, const os_config_t *candidate,
@@ -36,7 +39,25 @@ static const char provision_html[] =
     "Network <input name='ssid' maxlength='32'><br>"
     "Password <input name='password' type='password' maxlength='64'><br>"
     "Wallpaper URL <input name='wallpaper' size='48'><br>"
-    "Timezone (POSIX TZ) <input name='timezone' maxlength='63'><br>"
+    "Timezone (IANA) <select name='timezone'>"
+    "<option>Etc/UTC</option><option>America/Los_Angeles</option>"
+    "<option>America/Denver</option><option>America/Chicago</option>"
+    "<option>America/New_York</option><option>America/Toronto</option>"
+    "<option>America/Phoenix</option><option>America/Mexico_City</option>"
+    "<option>America/Sao_Paulo</option><option>America/Anchorage</option>"
+    "<option>America/Vancouver</option><option>Asia/Tokyo</option>"
+    "<option>Asia/Seoul</option><option>Asia/Shanghai</option>"
+    "<option>Asia/Hong_Kong</option><option>Asia/Singapore</option>"
+    "<option>Asia/Bangkok</option><option>Asia/Kolkata</option>"
+    "<option>Asia/Kathmandu</option><option>Asia/Dubai</option>"
+    "<option>Australia/Perth</option><option>Australia/Brisbane</option>"
+    "<option>Australia/Adelaide</option><option>Australia/Sydney</option>"
+    "<option>Europe/Reykjavik</option><option>Europe/London</option>"
+    "<option>Europe/Dublin</option><option>Europe/Paris</option>"
+    "<option>Europe/Berlin</option><option>Europe/Helsinki</option>"
+    "<option>Europe/Moscow</option><option>Africa/Johannesburg</option>"
+    "<option>Pacific/Honolulu</option><option>Pacific/Auckland</option>"
+    "</select><br>"
     "Assets repository (OWNER/REPO) <input name='assets_repository' maxlength='95'><br>"
     "Assets branch <input name='assets_branch' maxlength='63'><br>"
     "Manifest override (optional) <input name='manifest' maxlength='255' size='48'><br>"
@@ -47,17 +68,25 @@ static const char provision_html[] =
 static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        if (active_config->ssid[0]) esp_wifi_connect();
+        if (active_config->ssid[0]) {
+            network_status = OS_NETWORK_CONNECTING;
+            esp_wifi_connect();
+        } else network_status = OS_NETWORK_UNCONFIGURED;
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         connected = false;
+        network_status = active_config->ssid[0] ?
+                         OS_NETWORK_DISCONNECTED : OS_NETWORK_UNCONFIGURED;
         xEventGroupClearBits(wifi_events, WIFI_UP);
         xEventGroupSetBits(wifi_events, WIFI_RETRY);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         connected = true;
+        network_status = OS_NETWORK_CONNECTED;
         xEventGroupSetBits(wifi_events, WIFI_UP);
         ESP_LOGI(TAG, "Wi-Fi connected");
         if (!sntp_started) {
             esp_sntp_setoperatingmode(SNTP_OPMODE_POLL);
+            esp_sntp_set_sync_mode(SNTP_SYNC_MODE_SMOOTH);
+            esp_sntp_set_time_sync_notification_cb(os_time_note_sync);
             esp_sntp_setservername(0, "pool.ntp.org");
             // Keep the system wall clock disciplined after the initial
             // synchronization. ESP-IDF's time()/gettimeofday() clock is
@@ -72,6 +101,14 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 }
 
 bool os_network_connected(void) { return connected; }
+os_network_status_t os_network_status(void) { return network_status; }
+
+#ifdef ESSOS_DEV_DIAGNOSTICS
+bool os_network_test_disconnect(void)
+{
+    return connected && esp_wifi_disconnect() == ESP_OK;
+}
+#endif
 
 esp_err_t os_network_update(os_config_t *current, const os_config_t *candidate,
                             const char *edit_password)
@@ -91,12 +128,13 @@ static bool apply_settings(os_config_t *target, const os_config_t *candidate,
          !os_config_edit_password_matches(edit_password)) ||
         !os_config_valid(candidate)) return false;
     os_config_t next = *candidate;
+    bool wifi_changed = strcmp(target->ssid, next.ssid) ||
+                        strcmp(target->password, next.password);
     next.edit_password[0] = 0;
     if (os_config_save(&next) != ESP_OK) return false;
     *target = next;
-    setenv("TZ", next.timezone[0] ? next.timezone : "UTC0", 1);
-    tzset();
-    {
+    (void)os_timezone_apply(next.timezone);
+    if (wifi_changed) {
         wifi_config_t sta = {0};
         strlcpy((char *)sta.sta.ssid, next.ssid, sizeof(sta.sta.ssid));
         strlcpy((char *)sta.sta.password, next.password, sizeof(sta.sta.password));
@@ -126,9 +164,14 @@ esp_err_t os_network_apply(const os_config_t *config)
 
 static void reconnect_task(void *arg)
 {
+    unsigned retries = 0;
     while (1) {
         xEventGroupWaitBits(wifi_events, WIFI_RETRY, pdTRUE, pdFALSE, portMAX_DELAY);
         vTaskDelay(pdMS_TO_TICKS(2000));
+        if (++retries == 1 || retries % 5 == 0)
+            ESP_LOGI(TAG, "stack high-water task=%s phase=wifi-reconnect-%u min-free=%u bytes",
+                     pcTaskGetName(NULL), retries,
+                     (unsigned)uxTaskGetStackHighWaterMark(NULL));
         if (active_config->ssid[0]) (void)esp_wifi_connect();
     }
 }

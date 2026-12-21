@@ -6,6 +6,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_ota_ops.h"
+#include "esp_system.h"
 #include "esp_heap_caps.h"
 #include <stdlib.h>
 #include "nvs_flash.h"
@@ -17,9 +18,13 @@
 #include "os_font.h"
 #include "os_network.h"
 #include "os_wallpaper.h"
+#include "os_time.h"
+#include "os_timezone.h"
 
 static const char *TAG = "esspressive";
 static void app_worker_task(void *arg);
+static esp_reset_reason_t boot_reset_reason;
+static volatile bool warning_demo_active;
 static const uint16_t MOCHA_BASE = 0x18E5;
 static const uint16_t MOCHA_GREEN = 0xA732; /* #a6e3a1 */
 static const uint16_t MOCHA_RED = 0xF455; /* #f38ba8 */
@@ -32,6 +37,18 @@ static char previous_clock[8];
 static char previous_date[16];
 static int previous_time_valid = -1;
 static int previous_wifi = -1;
+static int previous_time_sync = -1;
+static bool previous_status_drawn;
+static char previous_status_icon_urls[3][OS_APPEARANCE_URL];
+static volatile int statusbar_test_mode = -1;
+static volatile bool icon_gallery_active;
+
+static void log_stack_watermark(const char *phase)
+{
+    ESP_LOGI(TAG, "stack high-water task=%s phase=%s min-free=%u bytes",
+             pcTaskGetName(NULL), phase,
+             (unsigned)uxTaskGetStackHighWaterMark(NULL));
+}
 
 static const uint8_t digits[12][5] = {
     {0x3E,0x51,0x49,0x45,0x3E}, {0x00,0x42,0x7F,0x40,0x00},
@@ -41,6 +58,110 @@ static const uint8_t digits[12][5] = {
     {0x36,0x49,0x49,0x49,0x36}, {0x06,0x49,0x49,0x29,0x1E},
     {0x00,0x36,0x36,0x00,0x00}, {0x08,0x08,0x08,0x08,0x08},
 };
+
+// Compact 5x7 glyphs used only for the startup power warning. This keeps the
+// warning independent of LittleFS, downloaded fonts, and network startup.
+static const uint8_t warning_font[54][7] = {
+    {0,0,14,1,15,17,15}, {16,16,30,17,17,17,30},
+    {0,0,14,16,16,16,14}, {1,1,15,17,17,17,15},
+    {0,0,14,17,31,16,14}, {6,8,30,8,8,8,8},
+    {0,15,17,17,15,1,14}, {16,16,30,17,17,17,17},
+    {4,0,12,4,4,4,14}, {0,0,0,0,0,0,0},
+    {16,16,18,20,24,20,18}, {12,4,4,4,4,4,14},
+    {0,0,26,21,21,21,21}, {0,0,30,17,17,17,17},
+    {0,0,14,17,17,17,14}, {0,30,17,17,30,16,16},
+    {0,0,0,0,0,0,0}, {0,0,22,25,16,16,16},
+    {0,0,15,16,14,1,30}, {8,8,30,8,8,9,6},
+    {0,0,17,17,17,19,13}, {0,0,0,0,0,0,0},
+    {0,0,17,17,21,21,10}, {0,0,0,0,0,0,0},
+    {0,17,17,17,15,1,14}, {0,0,0,0,0,0,0},
+    {14,17,17,31,17,17,17}, {30,17,17,30,17,17,30},
+    {14,17,16,16,16,17,14}, {30,17,17,17,17,17,30},
+    {31,16,16,30,16,16,31}, {31,16,16,30,16,16,16},
+    {14,17,16,23,17,17,15}, {17,17,17,31,17,17,17},
+    {14,4,4,4,4,4,14}, {7,2,2,2,18,18,12},
+    {17,18,20,24,20,18,17}, {16,16,16,16,16,16,31},
+    {17,27,21,21,17,17,17}, {17,25,21,19,17,17,17},
+    {14,17,17,17,17,17,14}, {30,17,17,30,16,16,16},
+    {14,17,17,17,21,18,13}, {30,17,17,30,20,18,17},
+    {15,16,16,14,1,1,30}, {31,4,4,4,4,4,4},
+    {17,17,17,17,17,17,14}, {17,17,17,17,17,10,4},
+    {17,17,17,21,21,21,10}, {17,17,10,4,10,17,17},
+    {17,17,10,4,4,4,4}, {31,1,2,4,8,16,31},
+    {0,0,0,0,0,4,8}, {0,0,0,0,0,0,4},
+};
+
+static const uint8_t *warning_glyph(char c)
+{
+    if (c >= 'a' && c <= 'z') return warning_font[c - 'a'];
+    if (c >= 'A' && c <= 'Z') return warning_font[26 + c - 'A'];
+    if (c == ',') return warning_font[52];
+    if (c == '.') return warning_font[53];
+    return NULL;
+}
+
+static const char *reset_reason_name(esp_reset_reason_t reason)
+{
+    switch (reason) {
+    case ESP_RST_UNKNOWN: return "unknown";
+    case ESP_RST_POWERON: return "power-on";
+    case ESP_RST_EXT: return "external";
+    case ESP_RST_SW: return "software";
+    case ESP_RST_PANIC: return "panic";
+    case ESP_RST_INT_WDT: return "interrupt-watchdog";
+    case ESP_RST_TASK_WDT: return "task-watchdog";
+    case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_DEEPSLEEP: return "deep-sleep";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_SDIO: return "SDIO";
+    case ESP_RST_USB: return "USB";
+    case ESP_RST_JTAG: return "JTAG";
+    case ESP_RST_EFUSE: return "eFuse";
+    case ESP_RST_PWR_GLITCH: return "power-glitch";
+    case ESP_RST_CPU_LOCKUP: return "CPU-lockup";
+    default: return "unrecognized";
+    }
+}
+
+static void draw_brownout_warning(void)
+{
+    static const char *lines[] = {
+        "Insufficient", "power detected.", "Check your USB",
+        "port, cable or", "power supply.",
+    };
+    const int scale = 2;
+    const int line_height = 14;
+    const int line_gap = 4;
+    const int total_height = 5 * line_height + 4 * line_gap;
+
+    os_display_fill(0xF800);
+    for (size_t line = 0; line < sizeof(lines) / sizeof(lines[0]); ++line) {
+        size_t chars = strlen(lines[line]);
+        int width = (int)chars * 6 * scale - scale;
+        int x = (OS_LCD_W - width) / 2;
+        int y = (OS_LCD_H - total_height) / 2 +
+                (int)line * (line_height + line_gap);
+        for (int row = 0; row < line_height; ++row)
+            for (int col = 0; col < width; ++col)
+                home_region[row * width + col] = 0xF800;
+        for (size_t ch = 0; ch < chars; ++ch) {
+            const uint8_t *glyph = warning_glyph(lines[line][ch]);
+            if (!glyph) continue;
+            for (int gy = 0; gy < 7; ++gy) {
+                for (int gx = 0; gx < 5; ++gx) {
+                    if (!(glyph[gy] & (1u << (4 - gx)))) continue;
+                    for (int sy = 0; sy < scale; ++sy)
+                        for (int sx = 0; sx < scale; ++sx) {
+                            int px = (int)ch * 6 * scale + gx * scale + sx;
+                            int py = gy * scale + sy;
+                            home_region[py * width + px] = 0xFFFF;
+                        }
+                }
+            }
+        }
+        os_display_blit(x, y, width, line_height, home_region);
+    }
+}
 
 static const char *install_method_name(os_install_method_t method)
 {
@@ -124,15 +245,16 @@ static bool render_text_region(const char *text, unsigned face_id,
 
 static void render_home(void)
 {
+    if (warning_demo_active) return;
     os_appearance_t appearance;
     os_appearance_get(&appearance);
     static os_appearance_t previous_appearance;
     static bool previous_appearance_valid;
-    time_t now = time(NULL);
+    time_t now = 0;
     struct tm tm;
-    localtime_r(&now, &tm);
+    bool valid = os_time_get_utc(&now) && localtime_r(&now, &tm) != NULL;
     char clock[8], date[16];
-    bool valid = tm.tm_year + 1900 >= 2020;
+    valid = valid && tm.tm_year + 1900 >= 2020;
     if (valid) {
         strftime(clock, sizeof(clock), "%H:%M", &tm);
         strftime(date, sizeof(date), "%Y-%m-%d", &tm);
@@ -175,6 +297,7 @@ static void render_home(void)
     if (date_changed)
         (void)render_text_region(date, 1, &appearance.date);
     if (clock_changed || date_changed) {
+        ESP_LOGI(TAG, "clock/date redraw: %s %s", clock, date);
         strlcpy(previous_clock, clock, sizeof(previous_clock));
         strlcpy(previous_date, date, sizeof(previous_date));
         previous_time_valid = valid;
@@ -185,15 +308,105 @@ static void render_home(void)
     previous_wallpaper_ready = wallpaper_ready;
     previous_wallpaper_generation = wallpaper_generation;
 
-    // Compact Wi-Fi strength glyph in the upper-right status area.
-    bool connected = os_network_connected();
-    if (previous_wifi != (int)connected) {
-        uint16_t c = connected ? MOCHA_GREEN : MOCHA_RED;
-        os_display_rect(187, 13, 28, 24, MOCHA_BASE);
-        for (int i=0; i<4; ++i)
-            os_display_rect(190 + 7*i, 29 - i*4, 4, 4 + i*4, c);
-        previous_wifi = connected;
+    // Three independent status compartments: Wi-Fi, time synchronization,
+    // and network configuration. Downloads are never performed in this loop.
+    os_network_status_t network = (os_network_status_t)
+        (statusbar_test_mode >= 0 ? statusbar_test_mode : os_network_status());
+    bool connected = network == OS_NETWORK_CONNECTED;
+    time_t sync_epoch;
+    bool synchronized = os_time_get_utc(&sync_epoch);
+    static const char *status_icon_names[] = {
+        "nf-md-wifi_sync", "nf-md-wifi_alert", "nf-md-wifi_cog",
+    };
+    bool icon_manifest_changed = false;
+    for (size_t i = 0; i < 3; ++i) {
+        os_appearance_icon_t icon;
+        bool found = os_appearance_icon_find(status_icon_names[i], &icon);
+        const char *url = found ? icon.batch_url : "";
+        if (strcmp(previous_status_icon_urls[i], url)) {
+            strlcpy(previous_status_icon_urls[i], url,
+                    sizeof(previous_status_icon_urls[i]));
+            icon_manifest_changed = true;
+        }
     }
+    if (!previous_status_drawn || previous_wifi != (int)network ||
+        previous_time_sync != (int)synchronized || wallpaper_changed ||
+        font_change || icon_manifest_changed) {
+        const int lefts[] = {156, 184, 212};
+        const int centers[] = {170, 198, 226};
+        const char *names[] = {
+            network == OS_NETWORK_CONNECTED ? "nf-md-wifi_sync" :
+            network == OS_NETWORK_CONNECTING ? "nf-md-wifi_cog" : "nf-md-wifi_alert",
+            synchronized ? "nf-md-wifi_sync" : "nf-md-wifi_alert",
+            network == OS_NETWORK_UNCONFIGURED ? "nf-md-wifi_alert" : "nf-md-wifi_cog",
+        };
+        const uint16_t colors[] = {
+            connected ? MOCHA_GREEN : MOCHA_RED,
+            synchronized ? MOCHA_GREEN : MOCHA_RED,
+            0x8DBF,
+        };
+        for (size_t i = 0; i < 3; ++i) {
+            os_display_rect(lefts[i], 5, 28, 26, MOCHA_BASE);
+            os_appearance_icon_t icon;
+            bool found = os_appearance_icon_find(names[i], &icon);
+            bool glyph_drawn = found &&
+                os_font_icon_draw(&icon, centers[i], 18, colors[i]);
+            if (glyph_drawn) {
+                ESP_LOGI(TAG, "status section %u: Nerd Font %s", (unsigned)i, names[i]);
+            } else {
+                ESP_LOGI(TAG, "status section %u: embedded fallback for %s",
+                         (unsigned)i, names[i]);
+                // Small embedded indicators are the only first-boot fallback.
+                if (i == 0) {
+                    for (int bar = 0; bar < 4; ++bar)
+                        os_display_rect(lefts[i] + 3 + bar * 5,
+                                        25 - bar * 4, 3, 3 + bar * 4, colors[i]);
+                } else if (i == 1) {
+                    os_display_rect(centers[i] - 6, 12, 12, 3, colors[i]);
+                    os_display_rect(centers[i] - 6, 17, 3, 5, colors[i]);
+                    os_display_rect(centers[i] - 6, 21, 12, 3, colors[i]);
+                } else {
+                    os_display_rect(centers[i] - 5, 12, 10, 10, colors[i]);
+                    os_display_rect(centers[i] - 2, 15, 4, 4, MOCHA_BASE);
+                }
+            }
+        }
+        os_display_rect(183, 8, 1, 20, 0x5ACE);
+        os_display_rect(211, 8, 1, 20, 0x5ACE);
+        previous_wifi = (int)network;
+        previous_time_sync = (int)synchronized;
+        previous_status_drawn = true;
+    }
+}
+
+static void print_time_diagnostics(const os_config_t *cfg)
+{
+    time_t utc;
+    if (!os_time_get_utc(&utc)) {
+        printf("UTC: unsynchronised; local: unavailable; timezone: %s; DST: unknown; last NTP: never\n",
+               cfg->timezone);
+        return;
+    }
+    struct tm utc_tm, local_tm;
+    char utc_text[24], local_text[40], sync_text[24] = "never";
+    if (!gmtime_r(&utc, &utc_tm) || !localtime_r(&utc, &local_tm)) {
+        printf("UTC: invalid; local: unavailable; timezone: %s; DST: unknown\n",
+               cfg->timezone);
+        return;
+    }
+    strftime(utc_text, sizeof(utc_text), "%Y-%m-%dT%H:%M:%SZ", &utc_tm);
+    strftime(local_text, sizeof(local_text), "%Y-%m-%d %H:%M:%S %Z (%z)",
+             &local_tm);
+    time_t last_sync;
+    if (os_time_get_last_sync(&last_sync)) {
+        struct tm sync_tm;
+        if (gmtime_r(&last_sync, &sync_tm))
+            strftime(sync_text, sizeof(sync_text), "%Y-%m-%dT%H:%M:%SZ",
+                     &sync_tm);
+    }
+    printf("UTC: %s; local: %s; timezone: %s; DST: %s; last NTP: %s\n",
+           utc_text, local_text, cfg->timezone,
+           local_tm.tm_isdst > 0 ? "active" : "inactive", sync_text);
 }
 
 static void serial_command_task(void *arg)
@@ -202,7 +415,11 @@ static void serial_command_task(void *arg)
     char line[384];
     char serial_edit_password[OS_EDIT_PASSWORD_MAX] = {0};
     bool serial_authorized = !os_config_edit_password_required();
-    printf("\nEsspressive OS serial commands: help | auth <edit-password> | wifi <ssid> <password> | wallpaper <https-url> | manifest <https-url> | status\n");
+#ifdef ESSOS_DEV_DIAGNOSTICS
+    printf("\nEsspressive OS serial commands: help | auth <edit-password> | wifi <ssid> <password> | wallpaper <https-url> | manifest <https-url> | timezone <IANA-name> | time | status | brownout-demo\n");
+#else
+    printf("\nEsspressive OS serial commands: help | auth <edit-password> | wifi <ssid> <password> | wallpaper <https-url> | manifest <https-url> | timezone <IANA-name> | time | status\n");
+#endif
     while (1) {
         if (!fgets(line, sizeof(line), stdin)) {
             vTaskDelay(pdMS_TO_TICKS(100));
@@ -214,7 +431,15 @@ static void serial_command_task(void *arg)
             printf("wifi <ssid> <password>  serial provisioning; saves to NVS\n");
             printf("wallpaper <https-url>   change wallpaper source\nstatus\n");
             printf("manifest <https-url>    change appearance/font manifest\n");
+            printf("timezone <IANA-name>    select a supported IANA timezone\n");
+            printf("time                    show UTC/local/DST/NTP diagnostics\n");
             printf("install <preconfigured|webui|serial>  select provisioning method\n");
+#ifdef ESSOS_DEV_DIAGNOSTICS
+            printf("brownout-demo           show warning safely and reboot normally\n");
+            printf("statusbar-demo           cycle connecting/connected/disconnected indicators\n");
+            printf("icon-gallery             show all seven official Nerd Font glyphs\n");
+            printf("wifi-reconnect-demo      disconnect briefly and verify automatic reconnect\n");
+#endif
         } else if (!strncmp(line, "auth ", 5)) {
             serial_authorized = os_config_edit_password_matches(line + 5);
             if (serial_authorized)
@@ -222,7 +447,8 @@ static void serial_command_task(void *arg)
             else serial_edit_password[0] = 0;
             printf("%s\n", serial_authorized ? "Authorized" : "Authorization failed");
         } else if ((!strncmp(line, "wifi ", 5) || !strncmp(line, "wallpaper ", 10) ||
-                    !strncmp(line, "manifest ", 9) || !strncmp(line, "install ", 8)) &&
+                    !strncmp(line, "manifest ", 9) || !strncmp(line, "install ", 8) ||
+                    !strncmp(line, "timezone ", 9)) &&
                    !serial_authorized) {
             printf("Authorize first with: auth <edit-password>\n");
         } else if (!strncmp(line, "wifi ", 5)) {
@@ -281,18 +507,85 @@ static void serial_command_task(void *arg)
                 printf("Manifest URL saved; refreshing appearance\n");
             }
             else printf("Could not save manifest URL\n");
+        } else if (!strncmp(line, "timezone ", 9)) {
+            const char *zone = line + 9;
+            if (!os_timezone_find(zone)) {
+                printf("Unsupported IANA timezone. Type help for the command form.\n");
+                continue;
+            }
+            os_config_t next = *cfg;
+            strlcpy(next.timezone, zone, sizeof(next.timezone));
+            esp_err_t err = os_network_update(cfg, &next, serial_edit_password);
+            printf("Timezone %s: %s\n", zone, err == ESP_OK ? "saved" : "save failed");
+        } else if (!strcmp(line, "time")) {
+            print_time_diagnostics(cfg);
         } else if (!strcmp(line, "status")) {
-            printf("Wi-Fi: %s; install method: %s; free heap: %u; min heap: %u\n",
+            printf("Reset reason: %s (%d); Wi-Fi: %s; install method: %s; free heap: %u; min heap: %u\n",
+                   reset_reason_name(boot_reset_reason), (int)boot_reset_reason,
                    os_network_connected() ? "connected" : "not connected",
                    install_method_name(cfg->install_method),
                    (unsigned)esp_get_free_heap_size(),
-                   (unsigned)esp_get_minimum_free_heap_size());
+                    (unsigned)esp_get_minimum_free_heap_size());
+#ifdef ESSOS_DEV_DIAGNOSTICS
+        } else if (!strcmp(line, "brownout-demo")) {
+            printf("Showing brownout warning for five seconds; no voltage fault is simulated.\n");
+            warning_demo_active = true;
+            vTaskDelay(pdMS_TO_TICKS(100));
+            draw_brownout_warning();
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            printf("Brownout warning demo complete; rebooting normally.\n");
+            esp_restart();
+        } else if (!strcmp(line, "statusbar-demo")) {
+            const int states[] = {
+                OS_NETWORK_CONNECTING, OS_NETWORK_CONNECTED, OS_NETWORK_DISCONNECTED,
+            };
+            const char *labels[] = {"connecting", "connected", "disconnected"};
+            for (size_t i = 0; i < 3; ++i) {
+                statusbar_test_mode = states[i];
+                printf("Showing Wi-Fi status: %s\n", labels[i]);
+                vTaskDelay(pdMS_TO_TICKS(2500));
+            }
+            statusbar_test_mode = -1;
+            printf("Restored live Wi-Fi status.\n");
+        } else if (!strcmp(line, "icon-gallery")) {
+            static const char *names[] = {
+                "nf-md-wifi", "nf-md-wifi_lock", "nf-md-wifi_lock_open",
+                "nf-md-wifi_cog", "nf-md-wifi_alert", "nf-md-wifi_sync",
+                "nf-md-connection",
+            };
+            static const uint32_t codepoints[] = {
+                0xF05A9, 0xF16BF, 0xF16C0, 0xF16BE, 0xF16B5, 0xF16C7, 0xF1616,
+            };
+            icon_gallery_active = true;
+            os_display_fill(MOCHA_BASE);
+            for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+                os_appearance_icon_t icon;
+                bool found = os_appearance_icon_find(names[i], &icon);
+                bool prepared = found && os_font_icon_prepare(&icon);
+                bool drawn = prepared &&
+                    os_font_icon_draw(&icon, OS_LCD_W / 2, OS_LCD_H / 2, 0xFFFF);
+                printf("icon-gallery %s U+%05lX prepared=%d drawn=%d; inspect display\n",
+                       names[i], (unsigned long)codepoints[i], prepared, drawn);
+                vTaskDelay(pdMS_TO_TICKS(1400));
+                if (prepared) os_font_icon_release(&icon);
+                os_display_fill(MOCHA_BASE);
+            }
+            icon_gallery_active = false;
+        } else if (!strcmp(line, "wifi-reconnect-demo")) {
+            bool started = os_network_test_disconnect();
+            printf("Wi-Fi reconnect exercise %s; watch wifi_retry stack watermark and connected status.\n",
+                   started ? "started" : "could not start (Wi-Fi not connected)");
+#endif
         } else if (*line) printf("Unknown command. Type help.\n");
     }
 }
 
 void app_main(void)
 {
+    boot_reset_reason = esp_reset_reason();
+    os_time_init();
+    ESP_LOGI(TAG, "reset reason: %s (%d)", reset_reason_name(boot_reset_reason),
+             (int)boot_reset_reason);
     // Filesystem, font cache and UI buffers are initialized in separate tasks;
     // keep the ESP-IDF main task's default stack out of the large UI call path.
     esp_err_t err = nvs_flash_init();
@@ -301,7 +594,7 @@ void app_main(void)
         while (1) vTaskDelay(pdMS_TO_TICKS(1000));
     }
     TaskHandle_t app_task = NULL;
-    xTaskCreate(app_worker_task, "essos_app", 8192, NULL, 5, &app_task);
+    xTaskCreate(app_worker_task, "essos_app", 12288, NULL, 5, &app_task);
     if (app_task) vTaskDelete(NULL);
     ESP_LOGE(TAG, "could not create application worker task");
     for (;;) vTaskDelay(pdMS_TO_TICKS(1000));
@@ -310,7 +603,12 @@ void app_main(void)
 static void app_worker_task(void *arg)
 {
     (void)arg;
+    log_stack_watermark("boot-enter");
     ESP_ERROR_CHECK(os_display_init());
+    if (boot_reset_reason == ESP_RST_BROWNOUT) {
+        draw_brownout_warning();
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
     os_display_fill(MOCHA_BASE);
     os_config_t config = {0};
     esp_err_t config_err = os_config_load(&config);
@@ -328,6 +626,13 @@ static void app_worker_task(void *arg)
     } else {
         ESP_LOGW(TAG, "LittleFS unavailable; using fallback background");
     }
+    log_stack_watermark("filesystem-config-loaded");
+    if (!os_timezone_apply(config.timezone)) {
+        ESP_LOGW(TAG, "unsupported timezone; using Etc/UTC");
+        strlcpy(config.timezone, "Etc/UTC", sizeof(config.timezone));
+        (void)os_timezone_apply(config.timezone);
+    }
+    ESP_LOGI(TAG, "timezone: %s", config.timezone);
     os_appearance_init(&config);
     os_font_init();
     os_appearance_t appearance;
@@ -336,17 +641,18 @@ static void app_worker_task(void *arg)
     ESP_LOGI(TAG, "provisioning method: %u", (unsigned)config.install_method);
     ESP_LOGI(TAG, "Esspressive OS v0.0.1 starting (GC9A01 240x240)");
     (void)os_network_start(&config);
+    log_stack_watermark("wifi-started");
     os_wallpaper_start(&config);
     esp_err_t ota_confirm_err = esp_ota_mark_app_valid_cancel_rollback();
     if (ota_confirm_err != ESP_OK && ota_confirm_err != ESP_ERR_NOT_FOUND)
         ESP_LOGW(TAG, "could not confirm healthy OTA image (%s)",
                  esp_err_to_name(ota_confirm_err));
-    xTaskCreate(serial_command_task, "serial_cmd", 3072, &config, 3, NULL);
-    setenv("TZ", config.timezone[0] ? config.timezone : "UTC0", 1);
-    tzset();
+    xTaskCreate(serial_command_task, "serial_cmd", 8192, &config, 3, NULL);
     while (1) {
+        static unsigned render_count;
+        if (++render_count % 30 == 0) log_stack_watermark("normal-render");
         int64_t ui_start = esp_timer_get_time();
-        render_home();
+        if (!icon_gallery_active) render_home();
         ESP_LOGI(TAG, "home render=%lld us", esp_timer_get_time() - ui_start);
         ESP_LOGI(TAG, "heap=%u min_heap=%u",
                  (unsigned)esp_get_free_heap_size(),

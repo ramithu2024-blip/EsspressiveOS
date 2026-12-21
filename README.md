@@ -44,7 +44,7 @@ Edit the values locally:
 installation_method=preconfigured
 wifi_ssid=YOUR_WIFI_NAME
 wifi_password=YOUR_WIFI_PASSWORD
-timezone=UTC0
+timezone=Etc/UTC
 assets_repository=ramithu2024-blip/EsspressiveOS-assets
 assets_branch=main
 ```
@@ -52,8 +52,12 @@ assets_branch=main
 The manifest URL is resolved automatically to
 `https://raw.githubusercontent.com/<assets_repository>/<assets_branch>/appearance.json`.
 An optional `appearance_manifest_url` overrides that URL. Optional
-`wallpaper_url` overrides the manifest wallpaper. `timezone` uses POSIX `TZ`
-syntax (for example `UTC0` or `EST5EDT,M3.2.0/2,M11.1.0/2`).
+`wallpaper_url` overrides the manifest wallpaper. `timezone` is an IANA name
+from the firmware's supported selector (for example `Australia/Sydney` or
+`America/Los_Angeles`). Firmware translates it to POSIX rules internally and
+automatically applies daylight-saving transitions. The selected IANA name is
+stored in NVS and shown in diagnostics. The currently supported zones are
+listed in [docs/timezones.md](docs/timezones.md).
 
 For preconfigured first installation only, stage and upload this file to
 LittleFS:
@@ -81,10 +85,33 @@ Serial commands are also available at 115200 baud:
 wifi <ssid> <password>
 wallpaper <https-url>
 manifest <https-url>
+timezone <IANA-name>
+time
 install <preconfigured|webui|serial>
 status
 help
 ```
+
+Startup logs include the ESP-IDF reset reason, and `status` reports it with
+Wi-Fi and heap diagnostics. When the built-in brownout detector reports a
+brownout reset, the display shows a red power warning for five seconds before
+normal startup continues.
+
+`time` reports UTC, local time, selected timezone, DST state, and the most
+recent successful NTP sync. The clock uses a monotonic timer between NTP syncs;
+timezone changes affect only local display conversion, not the UTC clock.
+
+For a safe display-only test, build and upload the developer environment:
+
+```sh
+pio run -e esp32-c3-os-dev -t upload
+pio device monitor -p /dev/ttyACM0 -b 115200
+```
+
+Enter `brownout-demo` in the serial monitor. It shows the same warning for
+five seconds, then reboots normally; it does not simulate a reset reason or
+change power thresholds. The command is excluded from `esp32-c3-os` release
+builds.
 
 Configuration and credentials are stored in the NVS namespace `essos`. Do not
 erase NVS when updating firmware. The default partition table keeps NVS at
@@ -98,6 +125,14 @@ from the configured assets repository over verified HTTPS. It caches the last
 valid manifest, wallpaper, and font batches in LittleFS for offline operation.
 The included default uses a 64 px Fantasque Sans Mono Bold clock and a 20 px
 Regular date. The firmware includes only a small recovery font.
+
+Status icons use official Nerd Fonts glyphs rendered to compact antialiased
+batches. The generator checks selected text-font coverage and automatically
+uses FantasqueSansM Nerd Font as the icon fallback when required; an explicit
+`icon_font` override is available. Only `nf-md-wifi_sync`, `nf-md-wifi_alert`,
+and `nf-md-wifi_cog` batches persist in LittleFS. Other icon batches are fetched on
+demand, held temporarily in RAM, and released when no longer needed. The ESP32
+never downloads or stores a complete Nerd Font.
 
 The canonical assets repository, generator, schema, font notices, and detailed
 customization/forking guide are at
