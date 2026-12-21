@@ -22,3 +22,7 @@ bool os_font_icon_prepare(const os_appearance_icon_t *icon);
 void os_font_icon_release(const os_appearance_icon_t *icon);
 bool os_font_icon_draw(const os_appearance_icon_t *icon, int center_x,
                        int center_y, uint16_t color);
+#ifdef ESSOS_DEV_DIAGNOSTICS
+bool os_font_icon_draw_probe(const os_appearance_icon_t *icon, int pixel_height,
+                             uint16_t color, uint16_t background);
+#endif

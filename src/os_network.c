@@ -111,6 +111,16 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 bool os_network_connected(void) { return connected; }
 os_network_status_t os_network_status(void) { return network_status; }
 
+os_network_security_t os_network_security(void)
+{
+    if (!connected) return OS_NETWORK_SECURITY_UNKNOWN;
+    wifi_ap_record_t ap = {0};
+    if (esp_wifi_sta_get_ap_info(&ap) != ESP_OK)
+        return OS_NETWORK_SECURITY_UNKNOWN;
+    return ap.authmode == WIFI_AUTH_OPEN ? OS_NETWORK_SECURITY_OPEN :
+                                           OS_NETWORK_SECURITY_SECURED;
+}
+
 #ifdef ESSOS_DEV_DIAGNOSTICS
 bool os_network_test_disconnect(void)
 {

@@ -10,9 +10,16 @@ typedef enum {
     OS_NETWORK_DISCONNECTED,
 } os_network_status_t;
 
+typedef enum {
+    OS_NETWORK_SECURITY_UNKNOWN = 0,
+    OS_NETWORK_SECURITY_OPEN,
+    OS_NETWORK_SECURITY_SECURED,
+} os_network_security_t;
+
 esp_err_t os_network_start(os_config_t *config);
 bool os_network_connected(void);
 os_network_status_t os_network_status(void);
+os_network_security_t os_network_security(void);
 #ifdef ESSOS_DEV_DIAGNOSTICS
 bool os_network_test_disconnect(void);
 #endif

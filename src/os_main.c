@@ -28,8 +28,6 @@ static esp_reset_reason_t boot_reset_reason;
 static volatile bool warning_demo_active;
 static volatile bool serial_debug_mode;
 static const uint16_t MOCHA_BASE = 0x18E5;
-static const uint16_t MOCHA_GREEN = 0xA732; /* #a6e3a1 */
-static const uint16_t MOCHA_RED = 0xF455; /* #f38ba8 */
 static uint16_t home_region[220 * 72];
 static os_font_rect_t previous_text_rect[2];
 static bool previous_text_rect_valid[2];
@@ -39,9 +37,12 @@ static char previous_clock[16];
 static char previous_date[24];
 static int previous_time_valid = -1;
 static int previous_wifi = -1;
-static int previous_time_sync = -1;
 static bool previous_status_drawn;
-static char previous_status_icon_urls[3][OS_APPEARANCE_URL];
+static char previous_status_icon_name[OS_APPEARANCE_ICON_NAME];
+static char previous_status_icon_url[OS_APPEARANCE_ICON_URL];
+static bool previous_companion_connected;
+static os_appearance_icon_style_t previous_wifi_style;
+static os_appearance_icon_style_t previous_companion_style;
 static volatile int statusbar_test_mode = -1;
 static volatile bool icon_gallery_active;
 
@@ -327,78 +328,69 @@ static void render_home(const os_config_t *cfg)
     previous_wallpaper_ready = wallpaper_ready;
     previous_wallpaper_generation = wallpaper_generation;
 
-    // Three independent status compartments: Wi-Fi, time synchronization,
-    // and network configuration. Downloads are never performed in this loop.
+    // Exactly one Wi-Fi glyph is shown. A companion glyph is gated by the
+    // explicit companion-session state; ordinary Wi-Fi clients do not count.
     os_network_status_t network = (os_network_status_t)
         (statusbar_test_mode >= 0 ? statusbar_test_mode : os_network_status());
-    bool connected = network == OS_NETWORK_CONNECTED;
-    time_t sync_epoch;
-    bool synchronized = os_time_get_utc(&sync_epoch);
-    static const char *status_icon_names[] = {
-        "nf-md-wifi_sync", "nf-md-wifi_alert", "nf-md-wifi_cog",
-    };
-    bool icon_manifest_changed = false;
-    for (size_t i = 0; i < 3; ++i) {
-        os_appearance_icon_t icon;
-        bool found = os_appearance_icon_find(status_icon_names[i], &icon);
-        const char *url = found ? icon.batch_url : "";
-        if (strcmp(previous_status_icon_urls[i], url)) {
-            strlcpy(previous_status_icon_urls[i], url,
-                    sizeof(previous_status_icon_urls[i]));
-            icon_manifest_changed = true;
-        }
-    }
+    os_network_security_t security = os_network_security();
+    const char *wifi_name =
+        network == OS_NETWORK_UNCONFIGURED ? "nf-md-wifi_cog" :
+        network == OS_NETWORK_CONNECTING ? "nf-md-wifi_sync" :
+        network == OS_NETWORK_DISCONNECTED ? "nf-md-wifi_alert" :
+        security == OS_NETWORK_SECURITY_SECURED ? "nf-md-wifi_lock" :
+        security == OS_NETWORK_SECURITY_OPEN ? "nf-md-wifi_lock_open" :
+                                                "nf-md-wifi";
+    os_appearance_icon_t wifi_icon;
+    bool wifi_icon_found = os_appearance_icon_find(wifi_name, &wifi_icon);
+    const char *wifi_icon_url = wifi_icon_found ? wifi_icon.batch_url : "";
+    // A paired companion transport is not currently available in firmware.
+    // Keep this false until an explicit session signal exists.
+    const bool companion_connected = false;
+    const os_appearance_icon_style_t wifi_style = appearance.status_wifi;
+    const os_appearance_icon_style_t companion_style = appearance.status_companion;
+    bool style_changed =
+        wifi_style.size != previous_wifi_style.size ||
+        wifi_style.color != previous_wifi_style.color ||
+        wifi_style.center_x != previous_wifi_style.center_x ||
+        wifi_style.center_y != previous_wifi_style.center_y ||
+        companion_style.size != previous_companion_style.size ||
+        companion_style.color != previous_companion_style.color ||
+        companion_style.center_x != previous_companion_style.center_x ||
+        companion_style.center_y != previous_companion_style.center_y;
     if (!previous_status_drawn || previous_wifi != (int)network ||
-        previous_time_sync != (int)synchronized || wallpaper_changed ||
-        font_change || icon_manifest_changed) {
-        const int lefts[] = {156, 184, 212};
-        const int centers[] = {170, 198, 226};
-        const char *names[] = {
-            network == OS_NETWORK_CONNECTED ? "nf-md-wifi_sync" :
-            network == OS_NETWORK_CONNECTING ? "nf-md-wifi_cog" : "nf-md-wifi_alert",
-            synchronized ? "nf-md-wifi_sync" : "nf-md-wifi_alert",
-            network == OS_NETWORK_UNCONFIGURED ? "nf-md-wifi_alert" : "nf-md-wifi_cog",
-        };
-        const uint16_t colors[] = {
-            connected ? MOCHA_GREEN : MOCHA_RED,
-            synchronized ? MOCHA_GREEN : MOCHA_RED,
-            0x8DBF,
-        };
-        for (size_t i = 0; i < 3; ++i) {
-            restore_wallpaper_rect(lefts[i], 5, 28, 26, home_region);
-            os_display_blit(lefts[i], 5, 28, 26, home_region);
-            os_appearance_icon_t icon;
-            bool found = os_appearance_icon_find(names[i], &icon);
-            bool glyph_drawn = found &&
-                os_font_icon_draw(&icon, centers[i], 18, colors[i]);
-            if (glyph_drawn) {
-                ESP_LOGI(TAG, "status section %u: Nerd Font %s", (unsigned)i, names[i]);
-            } else {
-                ESP_LOGI(TAG, "status section %u: embedded fallback for %s",
-                         (unsigned)i, names[i]);
-                // Small embedded indicators are the only first-boot fallback.
-                if (i == 0) {
-                    for (int bar = 0; bar < 4; ++bar)
-                        os_display_rect(lefts[i] + 3 + bar * 5,
-                                        25 - bar * 4, 3, 3 + bar * 4, colors[i]);
-                } else if (i == 1) {
-                    os_display_rect(centers[i] - 6, 12, 12, 3, colors[i]);
-                    os_display_rect(centers[i] - 6, 17, 3, 5, colors[i]);
-                    os_display_rect(centers[i] - 6, 21, 12, 3, colors[i]);
-                } else {
-                    os_display_rect(centers[i] - 5, 12, 10, 10, colors[i]);
-                    os_display_rect(centers[i] - 2, 15, 4, 4, MOCHA_BASE);
-                }
-            }
+        strcmp(previous_status_icon_name, wifi_name) || style_changed ||
+        strcmp(previous_status_icon_url, wifi_icon_url) ||
+        previous_companion_connected != companion_connected ||
+        wallpaper_changed || font_change) {
+        // Clear only the transparent status layer back to the current
+        // wallpaper; there are no panels, separators, or notification badges.
+        restore_wallpaper_rect(0, 0, OS_LCD_W, 64, home_region);
+        (void)os_display_blit(0, 0, OS_LCD_W, 64, home_region);
+        if (wifi_icon_found && wifi_icon.size == wifi_style.size &&
+            os_font_icon_draw(&wifi_icon, wifi_style.center_x, wifi_style.center_y,
+                              wifi_style.color)) {
+            ESP_LOGI(TAG, "Wi-Fi status glyph %s state=%d security=%d",
+                     wifi_name, (int)network, (int)security);
+        } else {
+            ESP_LOGW(TAG, "Wi-Fi status glyph %s unavailable or style-size mismatch",
+                     wifi_name);
         }
-        restore_wallpaper_rect(183, 8, 1, 20, home_region);
-        for (int y = 8; y < 28; ++y) home_region[y - 8] = 0x5ACE;
-        os_display_blit(183, 8, 1, 20, home_region);
-        restore_wallpaper_rect(211, 8, 1, 20, home_region);
-        for (int y = 8; y < 28; ++y) home_region[y - 8] = 0x5ACE;
-        os_display_blit(211, 8, 1, 20, home_region);
+        if (companion_connected) {
+            os_appearance_icon_t companion;
+            if (os_appearance_icon_find("nf-md-connection", &companion) &&
+                companion.size == companion_style.size)
+                (void)os_font_icon_draw(&companion, companion_style.center_x,
+                                        companion_style.center_y,
+                                        companion_style.color);
+        }
         previous_wifi = (int)network;
-        previous_time_sync = (int)synchronized;
+        strlcpy(previous_status_icon_name, wifi_name,
+                sizeof(previous_status_icon_name));
+        strlcpy(previous_status_icon_url, wifi_icon_url,
+                sizeof(previous_status_icon_url));
+        previous_wifi_style = wifi_style;
+        previous_companion_style = companion_style;
+        previous_companion_connected = companion_connected;
         previous_status_drawn = true;
     }
 }
@@ -492,6 +484,8 @@ static void serial_command_task(void *arg)
             printf("brownout-demo           show warning safely and reboot normally\n");
             printf("statusbar-demo           cycle connecting/connected/disconnected indicators\n");
             printf("icon-gallery             show all seven official Nerd Font glyphs\n");
+            printf("icon-probe               exact Wi-Fi glyph, 48px, white on black\n");
+            printf("icon-probe-export        stream the composited 48px PPM over USB\n");
             printf("wifi-reconnect-demo      disconnect briefly and verify automatic reconnect\n");
 #endif
         } else if (!strcmp(line, "debug")) {
@@ -648,6 +642,31 @@ static void serial_command_task(void *arg)
             os_display_fill(MOCHA_BASE);
             log_stack_watermark("icon-gallery-finished");
             icon_gallery_active = false;
+        } else if (!strcmp(line, "icon-probe")) {
+            os_appearance_icon_t icon;
+            bool found = os_appearance_icon_find("nf-md-wifi", &icon);
+            bool prepared = found && os_font_icon_prepare(&icon);
+            bool drawn = prepared &&
+                os_font_icon_draw_probe(&icon, 48, 0xFFFF, 0x0000);
+            printf("icon-probe nf-md-wifi U+F05A9 found=%d prepared=%d drawn=%d; "
+                   "48px white on black, inspect the physical display\n",
+                   found, prepared, drawn);
+        } else if (!strcmp(line, "icon-probe-export")) {
+            FILE *f = fopen("/littlefs/icon-probe.ppm", "rb");
+            if (!f) {
+                printf("Run icon-probe first; PPM export is not available.\n");
+            } else {
+                uint8_t buf[256];
+                size_t n;
+                printf("ICON-PROBE-PPM-HEX-BEGIN\n");
+                while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+                    for (size_t i = 0; i < n; ++i) printf("%02x", buf[i]);
+                    putchar('\n');
+                }
+                fclose(f);
+                (void)unlink("/littlefs/icon-probe.ppm");
+                printf("ICON-PROBE-PPM-HEX-END\n");
+            }
         } else if (!strcmp(line, "brownout-demo")) {
             printf("Showing brownout warning for five seconds; no voltage fault is simulated.\n");
             warning_demo_active = true;

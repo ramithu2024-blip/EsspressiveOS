@@ -95,8 +95,12 @@ static uint32_t crc32(const uint8_t *p, size_t len)
 static bool persistent_icon_name(const char *name)
 {
     return name && (!strcmp(name, "nf-md-wifi_sync") ||
+                    !strcmp(name, "nf-md-wifi") ||
+                    !strcmp(name, "nf-md-wifi_lock") ||
+                    !strcmp(name, "nf-md-wifi_lock_open") ||
                     !strcmp(name, "nf-md-wifi_alert") ||
-                    !strcmp(name, "nf-md-wifi_cog"));
+                    !strcmp(name, "nf-md-wifi_cog") ||
+                    !strcmp(name, "nf-md-connection"));
 }
 
 static bool icon_path(const os_appearance_icon_t *icon, char *path, size_t cap)
@@ -336,9 +340,13 @@ static size_t cache_usage(void)
             total += (size_t)st.st_size;
     }
     static const char *icons[] = {
+        "/littlefs/icon-wifi.bmf",
+        "/littlefs/icon-wifi_lock.bmf",
+        "/littlefs/icon-wifi_lock_open.bmf",
         "/littlefs/icon-wifi_sync.bmf",
         "/littlefs/icon-wifi_alert.bmf",
         "/littlefs/icon-wifi_cog.bmf",
+        "/littlefs/icon-connection.bmf",
     };
     for (size_t i = 0; i < sizeof(icons) / sizeof(icons[0]); ++i) {
         struct stat st;
@@ -667,14 +675,21 @@ bool os_font_icon_draw(const os_appearance_icon_t *icon, int center_x,
     }
     size_t base = r ? record_field_base(font_blob[4]) : 0;
     int width = r ? r[base] : 0, height = r ? r[base + 1] : 0;
-    int gx = center_x + (int8_t)r[base + 2] - width / 2;
-    int gy = center_y + (int8_t)r[base + 3] - height / 2;
+    // Icon API coordinates are bitmap centers, not font baselines. Bearings
+    // are retained in BMF for diagnostics but must not shift the visible box.
+    int gx = center_x - width / 2;
+    int gy = center_y - height / 2;
     if (record_codepoint(r, font_blob[4]) != icon->codepoint ||
         width > 64 || height > 64 ||
         gx < 0 || gy < 0 || gx + width > OS_LCD_W || gy + height > OS_LCD_H) {
         xSemaphoreGive(font_mutex);
         return false;
     }
+    ESP_LOGI(TAG, "icon draw %s U+%05lX bitmap=%dx%d bearing=(%d,%d) "
+             "rect=(%d,%d)-(%d,%d)",
+             icon->name, (unsigned long)icon->codepoint, width, height,
+             (int8_t)r[base + 2], (int8_t)r[base + 3],
+             gx, gy, gx + width - 1, gy + height - 1);
     if (!os_wallpaper_ready() ||
         !os_wallpaper_read_region(gx, gy, width, height, icon_pixels))
         for (int i = 0; i < width * height; ++i) icon_pixels[i] = 0x18E5;
@@ -694,6 +709,97 @@ bool os_font_icon_draw(const os_appearance_icon_t *icon, int center_x,
                  esp_err_to_name(draw_err));
     return draw_err == ESP_OK;
 }
+
+#ifdef ESSOS_DEV_DIAGNOSTICS
+bool os_font_icon_draw_probe(const os_appearance_icon_t *icon, int pixel_height,
+                             uint16_t color, uint16_t background)
+{
+    if (!icon || !font_mutex || pixel_height <= 0 || pixel_height > 64)
+        return false;
+    xSemaphoreTake(font_mutex, portMAX_DELAY);
+    char path[64];
+    FILE *f = persistent_icon_name(icon->name) &&
+              icon_path(icon, path, sizeof(path)) &&
+              cached_icon_matches(icon, path) ? fopen(path, "rb") : NULL;
+    size_t length = 0;
+    bool ok = false;
+    if (f) {
+        length = fread(font_blob, 1, sizeof(font_blob), f);
+        bool too_large = fgetc(f) != EOF;
+        fclose(f);
+        ok = !too_large && valid_batch(font_blob, length, icon->size) &&
+             font_blob[5] == 1 &&
+             record_codepoint(font_blob + FONT_HEADER_BYTES, font_blob[4]) ==
+                 icon->codepoint;
+    } else if (!persistent_icon_name(icon->name) &&
+               !strcmp(transient_icon_name, icon->name) &&
+               !strcmp(transient_icon_url, icon->batch_url) &&
+               transient_icon_len) {
+        memcpy(font_blob, transient_icon, transient_icon_len);
+        length = transient_icon_len;
+        ok = valid_batch(font_blob, length, icon->size) &&
+             font_blob[5] == 1 &&
+             record_codepoint(font_blob + FONT_HEADER_BYTES, font_blob[4]) ==
+                 icon->codepoint;
+    }
+    const uint8_t *r = ok ? font_blob + FONT_HEADER_BYTES : NULL;
+    if (!r) {
+        xSemaphoreGive(font_mutex);
+        return false;
+    }
+    size_t base = record_field_base(font_blob[4]);
+    int source_w = r[base], source_h = r[base + 1];
+    if (source_w <= 0 || source_h <= 0) {
+        xSemaphoreGive(font_mutex);
+        return false;
+    }
+    int width = (source_w * pixel_height + source_h / 2) / source_h;
+    if (width <= 0 || width > 64) {
+        xSemaphoreGive(font_mutex);
+        return false;
+    }
+    const uint8_t *bitmap = font_blob + record_offset(r, font_blob[4]);
+    for (int y = 0; y < pixel_height; ++y) {
+        int sy = y * source_h / pixel_height;
+        for (int x = 0; x < width; ++x) {
+            int sx = x * source_w / width;
+            uint8_t alpha = alpha_at(bitmap, (size_t)sy * source_w + sx);
+            icon_pixels[y * width + x] = blend_rgb565(background, color, alpha);
+        }
+    }
+    FILE *ppm = fopen("/littlefs/icon-probe.ppm", "wb");
+    if (ppm) {
+        bool saved = fprintf(ppm, "P6\n%d %d\n255\n", width, pixel_height) > 0;
+        for (int i = 0; saved && i < width * pixel_height; ++i) {
+            uint16_t px = icon_pixels[i];
+            uint8_t rgb[3] = {
+                (uint8_t)((((px >> 11) & 31) * 255 + 15) / 31),
+                (uint8_t)((((px >> 5) & 63) * 255 + 31) / 63),
+                (uint8_t)(((px & 31) * 255 + 15) / 31),
+            };
+            saved = fwrite(rgb, 1, sizeof(rgb), ppm) == sizeof(rgb);
+        }
+        if (fclose(ppm) != 0) saved = false;
+        ESP_LOGI(TAG, "icon probe composited buffer export %s",
+                 saved ? "/littlefs/icon-probe.ppm" : "failed");
+    } else {
+        ESP_LOGW(TAG, "icon probe composited buffer export unavailable");
+    }
+    int gx = (OS_LCD_W - width) / 2;
+    int gy = (OS_LCD_H - pixel_height) / 2;
+    ESP_LOGI(TAG, "icon probe %s U+%05lX source=%dx%d bearing=(%d,%d) "
+             "render=%dx%d at=(%d,%d), alpha=4-bit RGB565",
+             icon->name, (unsigned long)icon->codepoint, source_w, source_h,
+             (int8_t)r[base + 2], (int8_t)r[base + 3],
+             width, pixel_height, gx, gy);
+    os_display_fill(background);
+    esp_err_t err = os_display_blit(gx, gy, width, pixel_height, icon_pixels);
+    xSemaphoreGive(font_mutex);
+    if (err != ESP_OK)
+        ESP_LOGW(TAG, "icon probe display failed (%s)", esp_err_to_name(err));
+    return err == ESP_OK;
+}
+#endif
 
 static uint32_t glyph_codepoint(const uint8_t *r)
 {

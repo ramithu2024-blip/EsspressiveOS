@@ -158,9 +158,13 @@ static bool parse_icons(const char *json, const char *root_end)
         if (!persistent || (*persistent != 't' && *persistent != 'f')) return false;
         icon->persistent = *persistent == 't';
         bool required_persistent =
+            !strcmp(name, "nf-md-wifi") ||
+            !strcmp(name, "nf-md-wifi_lock") ||
+            !strcmp(name, "nf-md-wifi_lock_open") ||
             !strcmp(name, "nf-md-wifi_sync") ||
             !strcmp(name, "nf-md-wifi_alert") ||
-            !strcmp(name, "nf-md-wifi_cog");
+            !strcmp(name, "nf-md-wifi_cog") ||
+            !strcmp(name, "nf-md-connection");
         if (icon->persistent != required_persistent) return false;
         icon->codepoint = cp;
         icon->size = (uint8_t)size;
@@ -179,6 +183,41 @@ static bool parse_color(const char *text, uint16_t *color)
     unsigned r = (rgb >> 16) & 255, g = (rgb >> 8) & 255, b = rgb & 255;
     *color = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
     return true;
+}
+
+static bool parse_icon_style(const char *begin, const char *end,
+                             os_appearance_icon_style_t *style)
+{
+    uint32_t value;
+    char color[8];
+    if (!json_uint(begin, end, "size", 1, 64, &value)) return false;
+    style->size = (uint8_t)value;
+    if (!json_string(begin, end, "color", color, sizeof(color), false) ||
+        !parse_color(color, &style->color) ||
+        !json_uint(begin, end, "center_x", 0, 239, &value)) return false;
+    style->center_x = (uint8_t)value;
+    if (!json_uint(begin, end, "center_y", 0, 239, &value)) return false;
+    style->center_y = (uint8_t)value;
+    return true;
+}
+
+static bool parse_status_bar(const char *json, os_appearance_t *out)
+{
+    out->status_wifi = (os_appearance_icon_style_t){
+        .size = 48, .color = 0xCEBE, .center_x = 120, .center_y = 32,
+    };
+    out->status_companion = (os_appearance_icon_style_t){
+        .size = 48, .color = 0x8EFD, .center_x = 160, .center_y = 32,
+    };
+    const char *end = NULL;
+    const char *bar = object_for(json, "status_bar", &end);
+    if (!bar) return true;
+    const char *wifi_end = NULL, *companion_end = NULL;
+    const char *wifi = object_for(bar, "wifi", &wifi_end);
+    const char *companion = object_for(bar, "companion", &companion_end);
+    return wifi && companion &&
+           parse_icon_style(wifi, wifi_end, &out->status_wifi) &&
+           parse_icon_style(companion, companion_end, &out->status_companion);
 }
 
 static bool parse_face(const char *begin, const char *end, os_appearance_face_t *face)
@@ -218,6 +257,7 @@ static bool parse_manifest(const char *json, os_appearance_t *out)
         (out->wallpaper_url[0] && strncmp(out->wallpaper_url, "https://", 8)) ||
         !parse_face(clock, clock_end, &out->clock) ||
         !parse_face(date, date_end, &out->date) ||
+        !parse_status_bar(json, out) ||
         !parse_icons(json, root_end)) return false;
     if (icon_mutex) {
         xSemaphoreTake(icon_mutex, portMAX_DELAY);
