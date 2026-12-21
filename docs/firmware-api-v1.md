@@ -6,8 +6,11 @@ provisioning page:
 * `GET /api/v1/settings` returns JSON with `version`, `ssid`,
   `wallpaper_url`, `appearance_manifest_url`, `assets_repository`,
   `assets_branch`, `timezone`, and `edit_password_required`.
-* `PUT /api/v1/settings` accepts a JSON object with any subset of those
-  writable settings. Also accepted for compatibility with the hosted client:
+* `PUT /api/v1/settings` currently returns `403` on the recovery HTTP server.
+  It will not read a request body or accept an edit password over plaintext
+  HTTP. Writes require the future paired, per-device HTTPS interface. The
+  accepted writable fields for that interface will be any subset of those
+  settings. Also accepted for compatibility with the hosted client:
   `wifi_ssid`, `wifi_password`, `wallpaper`, `manifest`, `assetsRepository`,
   and `assetsBranch`.
 * Protected writes include `edit_password`. The optional
@@ -22,13 +25,13 @@ Cached wallpaper, manifest, and font assets now use SHA-256 content digests as
 cache integrity/identity sidecars. Existing cache files without a digest remain
 usable and are not erased as part of normal startup or update.
 
-Legacy `POST /save` remains supported and uses the same validation and edit
-password check. Its `password` input remains the Wi-Fi password; use
-`edit_password` for authorization and `new_edit_password` to change the edit
-password. Serial settings changes require `auth <edit-password>` first when
-password protection is enabled.
+Legacy `POST /save` is limited to first-time recovery provisioning. It rejects
+requests once Wi-Fi is configured or edit-password protection is enabled.
+Serial settings changes require `auth <edit-password>` first when password
+protection is enabled.
 
-**Transport limitation:** this existing provisioning server is HTTP, not TLS.
-The password is PBKDF2-HMAC-SHA-256 (12,000 iterations, random 16-byte salt)
-hashed before NVS storage, but clients on the same network can observe an
-HTTP authorization password. Do not use this API across an untrusted network.
+**Transport limitation:** this existing recovery server is HTTP, not TLS.
+Edit-password values are PBKDF2-HMAC-SHA-256 (12,000 iterations, random
+16-byte salt) hashed before NVS storage. API writes are disabled over HTTP;
+the legacy form is available only for initial provisioning. Do not use the
+recovery server across an untrusted network.

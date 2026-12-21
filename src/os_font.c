@@ -18,7 +18,7 @@
 #define FONT_HEADER_BYTES 12
 #define FONT_RECORD_BYTES 11
 #define FONT_GLYPHS 12
-#define FONT_MAX_CACHE_BYTES (1536 * 1024)
+#define FONT_MAX_CACHE_BYTES (1024 * 1024)
 
 static const char *TAG = "font";
 static const char *font_paths[2] = {"/littlefs/font-clock.bmf", "/littlefs/font-date.bmf"};

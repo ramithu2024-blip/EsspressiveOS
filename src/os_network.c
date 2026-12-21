@@ -179,6 +179,12 @@ static bool form_value(const char *body, const char *key, char *out, size_t cap)
 
 static esp_err_t portal_save(httpd_req_t *req)
 {
+    // This recovery form is deliberately limited to first-time provisioning.
+    // Normal settings edits require a transport-authenticated HTTPS endpoint;
+    // never send an edit password or overwrite an established install via HTTP.
+    if (active_config->ssid[0] || os_config_edit_password_required())
+        return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
+                                   "Use the paired HTTPS settings interface");
     char body[2048] = {0};
     if (req->content_len <= 0 || req->content_len >= (int)sizeof(body))
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid form");
@@ -263,8 +269,11 @@ static esp_err_t portal_save(httpd_req_t *req)
 static esp_err_t api_settings_get(httpd_req_t *req)
 {
     const os_config_t *c = active_config;
-    char response[1800];
-    char fields[1400];
+    // The ESP-IDF HTTP server task has a small stack. Keep serialization
+    // buffers static rather than consuming several KiB on the request stack.
+    // Handlers are dispatched serially by this server task.
+    static char response[1800];
+    static char fields[1400];
     const char *values[] = {c->ssid, c->wallpaper_url, c->appearance_manifest_url,
         c->assets_repository, c->assets_branch, c->timezone};
     const char *names[] = {"ssid", "wallpaper_url", "appearance_manifest_url",
@@ -290,14 +299,17 @@ static esp_err_t api_settings_get(httpd_req_t *req)
         fields[used++] = '"';
         fields[used] = 0;
     }
-    snprintf(response, sizeof(response),
+    int response_len = snprintf(response, sizeof(response),
         "{\"version\":1,%s,\"edit_password_required\":%s}",
         fields, os_config_edit_password_required() ? "true" : "false");
+    if (response_len < 0 || (size_t)response_len >= sizeof(response))
+        return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Response too large");
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_sendstr(req, response);
 }
 
+#if 0 /* Used when the paired HTTPS settings endpoint is implemented. */
 static bool json_string_field(const char *json, const char *key, char *out, size_t cap)
 {
     char needle[80];
@@ -391,58 +403,16 @@ static bool valid_flat_json_object(const char *json)
     }
     return false;
 }
+#endif
 
 static esp_err_t api_settings_put(httpd_req_t *req)
 {
-    char body[2048] = {0};
-    if (req->content_len <= 0 || req->content_len >= (int)sizeof(body))
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON body");
-    size_t total = 0;
-    while (total < (size_t)req->content_len) {
-        int got = httpd_req_recv(req, body + total, req->content_len - total);
-        if (got <= 0) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Read failed");
-        total += got;
-    }
-    body[total] = 0;
-    if (!valid_flat_json_object(body)) {
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Expected JSON object");
-    }
-    os_config_t next = *active_config;
-    char edit_password[OS_EDIT_PASSWORD_MAX] = {0};
-    char new_edit_password[OS_EDIT_PASSWORD_MAX] = {0};
-    bool valid =
-        json_string_field(body, "ssid", next.ssid, sizeof(next.ssid)) &&
-        json_string_field(body, "wifi_ssid", next.ssid, sizeof(next.ssid)) &&
-        json_string_field(body, "password", next.password, sizeof(next.password)) &&
-        json_string_field(body, "wifi_password", next.password, sizeof(next.password)) &&
-        json_string_field(body, "wallpaper_url", next.wallpaper_url, sizeof(next.wallpaper_url)) &&
-        json_string_field(body, "wallpaper", next.wallpaper_url, sizeof(next.wallpaper_url)) &&
-        json_string_field(body, "appearance_manifest_url", next.appearance_manifest_url, sizeof(next.appearance_manifest_url)) &&
-        json_string_field(body, "manifest", next.appearance_manifest_url, sizeof(next.appearance_manifest_url)) &&
-        json_string_field(body, "assets_repository", next.assets_repository, sizeof(next.assets_repository)) &&
-        json_string_field(body, "assetsRepository", next.assets_repository, sizeof(next.assets_repository)) &&
-        json_string_field(body, "assets_branch", next.assets_branch, sizeof(next.assets_branch)) &&
-        json_string_field(body, "assetsBranch", next.assets_branch, sizeof(next.assets_branch)) &&
-        json_string_field(body, "timezone", next.timezone, sizeof(next.timezone)) &&
-        json_string_field(body, "edit_password", edit_password, sizeof(edit_password)) &&
-        json_string_field(body, "new_edit_password", new_edit_password, sizeof(new_edit_password));
-    if (!valid) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid setting");
-    if (new_edit_password[0] &&
-        (strlen(new_edit_password) < 8 ||
-         strlen(new_edit_password) >= sizeof(new_edit_password)))
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Edit password rejected");
-    if (!os_config_resolve_assets(&next) ||
-        os_network_update(active_config, &next, edit_password) != ESP_OK)
-        return httpd_resp_send_err(req, os_config_edit_password_required() ?
-            HTTPD_401_UNAUTHORIZED : HTTPD_400_BAD_REQUEST, "Settings rejected");
-    if (new_edit_password[0] &&
-        os_config_set_edit_password(new_edit_password) != ESP_OK)
-        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Edit password rejected");
-    os_wallpaper_start(active_config);
-    os_wallpaper_refresh_appearance(active_config);
-    httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    return httpd_resp_sendstr(req, "{\"ok\":true}");
+    (void)req;
+    // The API currently runs on the recovery HTTP server only. Until a
+    // per-device HTTPS identity and client pin/pairing flow are available,
+    // reject every API write before reading a request body or password.
+    return httpd_resp_send_err(req, HTTPD_403_FORBIDDEN,
+                               "Settings writes require paired HTTPS");
 }
 
 static void start_portal(void)

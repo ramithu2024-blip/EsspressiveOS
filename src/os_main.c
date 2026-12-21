@@ -5,6 +5,7 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_ota_ops.h"
 #include "esp_heap_caps.h"
 #include <stdlib.h>
 #include "nvs_flash.h"
@@ -336,6 +337,10 @@ static void app_worker_task(void *arg)
     ESP_LOGI(TAG, "Esspressive OS v0.0.1 starting (GC9A01 240x240)");
     (void)os_network_start(&config);
     os_wallpaper_start(&config);
+    esp_err_t ota_confirm_err = esp_ota_mark_app_valid_cancel_rollback();
+    if (ota_confirm_err != ESP_OK && ota_confirm_err != ESP_ERR_NOT_FOUND)
+        ESP_LOGW(TAG, "could not confirm healthy OTA image (%s)",
+                 esp_err_to_name(ota_confirm_err));
     xTaskCreate(serial_command_task, "serial_cmd", 3072, &config, 3, NULL);
     setenv("TZ", config.timezone[0] ? config.timezone : "UTC0", 1);
     tzset();

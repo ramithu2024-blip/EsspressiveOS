@@ -17,7 +17,7 @@
 #define MANIFEST_TEMP MANIFEST_PATH ".tmp"
 #define MANIFEST_MAX_BYTES 4096
 #define MANIFEST_MIN_CACHE (2 * 24 * 1024)
-#define MANIFEST_MAX_CACHE (1536 * 1024)
+#define MANIFEST_MAX_CACHE (1024 * 1024)
 
 static const char *TAG = "appearance";
 static os_appearance_t current;

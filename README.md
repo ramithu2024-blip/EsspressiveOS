@@ -1,5 +1,8 @@
 # Esspressive OS
 
+Release builds and the current OTA partition safety limitation are documented
+in [docs/ota-safety.md](docs/ota-safety.md).
+
 Esspressive OS is an ESP-IDF / FreeRTOS firmware for the ESP32-C3 round
 display board with a 240×240 GC9A01 panel and CST816D touch controller. The
 current firmware provides a clock/date home screen, Wi-Fi provisioning,
@@ -68,6 +71,10 @@ configuration or firmware updates.**
 If Wi-Fi has not been configured, connect to the board's `EssOS-Setup` access
 point and open <http://192.168.4.1/>. The WebUI saves Wi-Fi, timezone, assets
 repository and branch directly to NVS; no filesystem upload is required.
+This plain-HTTP form is limited to first-time recovery provisioning. Once
+Wi-Fi is configured, it rejects writes; `PUT /api/v1/settings` likewise
+returns 403 until paired HTTPS is available. Do not submit edit passwords
+over HTTP.
 Serial commands are also available at 115200 baud:
 
 ```text
