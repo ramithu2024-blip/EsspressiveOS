@@ -410,7 +410,7 @@ refresh_appearance:
             ESP_LOGW(TAG, "still waiting for Wi-Fi before appearance/font fetch");
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
-    ESP_LOGI(TAG, "Wi-Fi ready; fetching appearance manifest");
+    ESP_LOGI(TAG, "Wi-Fi ready; checking appearance manifest");
     bool manifest_ok = os_appearance_refresh(&wall_config);
     ESP_LOGI(TAG, "appearance refresh: %s", manifest_ok ? "loaded" : "using current/default");
     ESP_LOGI(TAG, "stack high-water task=%s phase=manifest-finished min-free=%u bytes",

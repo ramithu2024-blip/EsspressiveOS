@@ -27,6 +27,15 @@ static bool valid_https_url(const char *url)
     return true;
 }
 
+static bool valid_date_format(const char *format)
+{
+    static const char *const allowed[] = {"%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y",
+        "%d.%m.%Y", "%b %d, %Y", "%d %b %Y", "%A, %B %d", "%a %d %b"};
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); ++i)
+        if (!strcmp(format, allowed[i])) return true;
+    return false;
+}
+
 static bool read_password_record(uint8_t salt[PASSWORD_SALT_BYTES],
                                  uint8_t digest[PASSWORD_HASH_BYTES])
 {
@@ -107,6 +116,7 @@ bool os_config_valid(const os_config_t *cfg)
         strlen(cfg->wallpaper_url) >= sizeof(cfg->wallpaper_url) ||
         strlen(cfg->appearance_manifest_url) >= sizeof(cfg->appearance_manifest_url) ||
         strlen(cfg->timezone) >= sizeof(cfg->timezone) ||
+        !valid_date_format(cfg->date_format) ||
         !os_timezone_find(cfg->timezone) ||
         (cfg->wallpaper_url[0] && !valid_https_url(cfg->wallpaper_url)) ||
         (cfg->appearance_manifest_url[0] &&
@@ -160,6 +170,8 @@ esp_err_t os_config_load(os_config_t *cfg)
             sizeof(cfg->assets_repository));
     strlcpy(cfg->assets_branch, DEFAULT_ASSETS_BRANCH, sizeof(cfg->assets_branch));
     strlcpy(cfg->timezone, DEFAULT_TIMEZONE, sizeof(cfg->timezone));
+    strlcpy(cfg->date_format, "%Y-%m-%d", sizeof(cfg->date_format));
+    cfg->clock_24_hour = true;
     nvs_handle_t nvs;
     esp_err_t err = nvs_open(CONFIG_NAMESPACE, NVS_READONLY, &nvs);
     if (err == ESP_ERR_NVS_NOT_FOUND || err == ESP_ERR_NVS_INVALID_STATE)
@@ -179,6 +191,13 @@ esp_err_t os_config_load(os_config_t *cfg)
     (void)nvs_get_str(nvs, "assets_branch", cfg->assets_branch, &n);
     n = sizeof(cfg->timezone);
     (void)nvs_get_str(nvs, "timezone", cfg->timezone, &n);
+    n = sizeof(cfg->date_format);
+    (void)nvs_get_str(nvs, "date_format", cfg->date_format, &n);
+    uint8_t clock_24_hour = cfg->clock_24_hour ? 1 : 0;
+    if (nvs_get_u8(nvs, "clock_24h", &clock_24_hour) == ESP_OK)
+        cfg->clock_24_hour = clock_24_hour != 0;
+    if (!valid_date_format(cfg->date_format))
+        strlcpy(cfg->date_format, "%Y-%m-%d", sizeof(cfg->date_format));
     if (!strcmp(cfg->timezone, "UTC0") || !os_timezone_find(cfg->timezone))
         strlcpy(cfg->timezone, DEFAULT_TIMEZONE, sizeof(cfg->timezone));
     uint8_t method = OS_INSTALL_PRECONFIGURED;
@@ -208,6 +227,8 @@ esp_err_t os_config_save(const os_config_t *cfg)
     if (err == ESP_OK) err = nvs_set_str(nvs, "assets_repo", next.assets_repository);
     if (err == ESP_OK) err = nvs_set_str(nvs, "assets_branch", next.assets_branch);
     if (err == ESP_OK) err = nvs_set_str(nvs, "timezone", next.timezone);
+    if (err == ESP_OK) err = nvs_set_str(nvs, "date_format", next.date_format);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, "clock_24h", next.clock_24_hour ? 1 : 0);
     if (err == ESP_OK && valid_method(next.install_method))
         err = nvs_set_u8(nvs, "install", (uint8_t)next.install_method);
     if (err == ESP_OK) err = nvs_commit(nvs);
@@ -262,6 +283,12 @@ esp_err_t os_config_import_file(os_config_t *cfg)
             strlcpy(next.assets_branch, eq, sizeof(next.assets_branch));
         else if (!strcmp(line, "timezone") && eq[0])
             strlcpy(next.timezone, eq, sizeof(next.timezone));
+        else if (!strcmp(line, "clock_format")) {
+            if (!strcmp(eq, "12h") || !strcmp(eq, "24h"))
+                next.clock_24_hour = !strcmp(eq, "24h");
+        }
+        else if (!strcmp(line, "date_format") && valid_date_format(eq))
+            strlcpy(next.date_format, eq, sizeof(next.date_format));
         else if (!strcmp(line, "installation_method")) {
             if (!strcmp(eq, "preconfigured")) next.install_method = OS_INSTALL_PRECONFIGURED;
             else if (!strcmp(eq, "webui")) next.install_method = OS_INSTALL_WEBUI;

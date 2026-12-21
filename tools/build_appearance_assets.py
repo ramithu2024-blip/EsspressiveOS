@@ -13,7 +13,8 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 from fontTools.ttLib import TTFont
 
-CHARS = "0123456789:-"
+CLOCK_CHARS = "0123456789:AMP "
+DATE_CHARS = "0123456789:-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz, "
 NERD_GLYPHS = {
     "nf-md-wifi": 0xF05A9,
     "nf-md-wifi_lock": 0xF16BF,
@@ -37,7 +38,7 @@ def coverage(source: Path) -> set[int]:
         font.close()
 
 
-def make_batch(source: Path, size: int, glyphs: str = CHARS) -> bytes:
+def make_batch(source: Path, size: int, glyphs: str) -> bytes:
     face = ImageFont.truetype(str(source), size)
     version = 2 if any(ord(ch) > 0xffff for ch in glyphs) else 1
     record = RECORD_V2 if version == 2 else RECORD_V1
@@ -85,7 +86,8 @@ def build(manifest_path: Path, output: Path,
     for name in ("clock", "date"):
         spec = manifest[name]
         source = resolve_font(manifest_path, spec["source"])
-        (output / f"font-{name}.bmf").write_bytes(make_batch(source, spec["size"]))
+        glyphs = CLOCK_CHARS if name == "clock" else DATE_CHARS
+        (output / f"font-{name}.bmf").write_bytes(make_batch(source, spec["size"], glyphs))
 
     icons = manifest.get("icons", {})
     requested = {**{name: {"codepoint": cp, "size": 20, "persistent": name in

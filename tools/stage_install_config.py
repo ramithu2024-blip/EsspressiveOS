@@ -16,6 +16,8 @@ LIMITS = {
     "assets_repository": 95,
     "assets_branch": 63,
     "timezone": 63,
+    "clock_format": 3,
+    "date_format": 23,
 }
 METHODS = {"preconfigured", "webui", "serial"}
 TIMEZONES = {
@@ -30,6 +32,10 @@ TIMEZONES = {
     "Europe/Berlin", "Europe/Dublin", "Europe/Helsinki", "Europe/London",
     "Europe/Moscow", "Europe/Paris", "Europe/Reykjavik",
     "Africa/Johannesburg", "Pacific/Auckland", "Pacific/Honolulu",
+}
+DATE_FORMATS = {
+    "%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y", "%d.%m.%Y",
+    "%b %d, %Y", "%d %b %Y", "%A, %B %d", "%a %d %b",
 }
 
 
@@ -61,6 +67,10 @@ def main() -> int:
                 f"{SOURCE}:{number}: unsupported IANA timezone; choose one of "
                 + ", ".join(sorted(TIMEZONES))
             )
+        elif key == "clock_format" and value not in {"12h", "24h"}:
+            raise ValueError(f"{SOURCE}:{number}: clock_format must be 12h or 24h")
+        elif key == "date_format" and value not in DATE_FORMATS:
+            raise ValueError(f"{SOURCE}:{number}: unsupported date_format")
         values[key] = value
     method = values.get("installation_method", "preconfigured")
     if method == "preconfigured" and values.get("wifi_ssid") in (None, "", "YOUR_WIFI_NAME"):

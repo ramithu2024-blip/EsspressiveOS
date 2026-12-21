@@ -58,6 +58,14 @@ static const char provision_html[] =
     "<option>Europe/Moscow</option><option>Africa/Johannesburg</option>"
     "<option>Pacific/Honolulu</option><option>Pacific/Auckland</option>"
     "</select><br>"
+    "Clock format <select name='clock_format'><option value='24h'>24-hour</option>"
+    "<option value='12h'>12-hour with AM/PM</option></select><br>"
+    "Date format <select name='date_format'>"
+    "<option value='%Y-%m-%d'>YYYY-MM-DD</option><option value='%d/%m/%Y'>DD/MM/YYYY</option>"
+    "<option value='%m/%d/%Y'>MM/DD/YYYY</option><option value='%d.%m.%Y'>DD.MM.YYYY</option>"
+    "<option value='%b %d, %Y'>Mon DD, YYYY</option><option value='%d %b %Y'>DD Mon YYYY</option>"
+    "<option value='%A, %B %d'>Weekday, Month DD</option><option value='%a %d %b'>Weekday DD Mon</option>"
+    "</select><br>"
     "Assets repository (OWNER/REPO) <input name='assets_repository' maxlength='95'><br>"
     "Assets branch <input name='assets_branch' maxlength='63'><br>"
     "Manifest override (optional) <input name='manifest' maxlength='255' size='48'><br>"
@@ -168,6 +176,10 @@ static void reconnect_task(void *arg)
     while (1) {
         xEventGroupWaitBits(wifi_events, WIFI_RETRY, pdTRUE, pdFALSE, portMAX_DELAY);
         vTaskDelay(pdMS_TO_TICKS(2000));
+        if (connected) {
+            ESP_LOGI(TAG, "Wi-Fi recovered before retry; skipping reconnect");
+            continue;
+        }
         if (++retries == 1 || retries % 5 == 0)
             ESP_LOGI(TAG, "stack high-water task=%s phase=wifi-reconnect-%u min-free=%u bytes",
                      pcTaskGetName(NULL), retries,
@@ -263,6 +275,15 @@ static esp_err_t portal_save(httpd_req_t *req)
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid timezone");
     if (optional[0]) strlcpy(next.timezone, optional, sizeof(next.timezone));
     optional[0] = 0;
+    if (!form_value(body, "clock_format", optional, sizeof(optional)) ||
+        (optional[0] && strcmp(optional, "12h") && strcmp(optional, "24h")))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid clock format");
+    if (optional[0]) next.clock_24_hour = !strcmp(optional, "24h");
+    optional[0] = 0;
+    if (!form_value(body, "date_format", optional, sizeof(optional)))
+        return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid date format");
+    if (optional[0]) strlcpy(next.date_format, optional, sizeof(next.date_format));
+    optional[0] = 0;
     if (!form_value(body, "assets_repository", optional, sizeof(optional)))
         return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid assets repository");
     if (optional[0]) strlcpy(next.assets_repository, optional,
@@ -318,12 +339,13 @@ static esp_err_t api_settings_get(httpd_req_t *req)
     static char response[1800];
     static char fields[1400];
     const char *values[] = {c->ssid, c->wallpaper_url, c->appearance_manifest_url,
-        c->assets_repository, c->assets_branch, c->timezone};
+        c->assets_repository, c->assets_branch, c->timezone, c->date_format,
+        c->clock_24_hour ? "24h" : "12h"};
     const char *names[] = {"ssid", "wallpaper_url", "appearance_manifest_url",
-        "assets_repository", "assets_branch", "timezone"};
+        "assets_repository", "assets_branch", "timezone", "date_format", "clock_format"};
     size_t used = 0;
     fields[0] = 0;
-    for (size_t i = 0; i < 6; ++i) {
+    for (size_t i = 0; i < 8; ++i) {
         int n = snprintf(fields + used, sizeof(fields) - used, "%s\"%s\":\"",
                          i ? "," : "", names[i]);
         if (n < 0 || (size_t)n >= sizeof(fields) - used)

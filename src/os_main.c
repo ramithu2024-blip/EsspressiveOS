@@ -33,8 +33,8 @@ static os_font_rect_t previous_text_rect[2];
 static bool previous_text_rect_valid[2];
 static bool previous_wallpaper_ready;
 static uint32_t previous_wallpaper_generation;
-static char previous_clock[8];
-static char previous_date[16];
+static char previous_clock[16];
+static char previous_date[24];
 static int previous_time_valid = -1;
 static int previous_wifi = -1;
 static int previous_time_sync = -1;
@@ -232,9 +232,12 @@ static bool render_text_region(const char *text, unsigned face_id,
     }
     if (region.w <= 0 || region.h <= 0 || region.w > 220 || region.h > 72)
         return false;
-    if (!os_wallpaper_ready() ||
-        !os_wallpaper_read_region(region.x, region.y, region.w, region.h, home_region))
+    if (os_wallpaper_ready()) {
+        if (!os_wallpaper_read_region(region.x, region.y, region.w, region.h, home_region))
+            return false;
+    } else {
         for (int i = 0; i < region.w * region.h; ++i) home_region[i] = MOCHA_BASE;
+    }
     if (!os_font_draw_buffer(face_id, face, text, home_region, &region))
         draw_recovery_buffer(text, face, &region, home_region);
     os_display_blit(region.x, region.y, region.w, region.h, home_region);
@@ -243,23 +246,33 @@ static bool render_text_region(const char *text, unsigned face_id,
     return true;
 }
 
-static void render_home(void)
+static void restore_wallpaper_rect(int x, int y, int w, int h, uint16_t *pixels)
+{
+    if (os_wallpaper_ready() && os_wallpaper_read_region(x, y, w, h, pixels))
+        return;
+    for (int i = 0; i < w * h; ++i) pixels[i] = MOCHA_BASE;
+}
+
+static void render_home(const os_config_t *cfg)
 {
     if (warning_demo_active) return;
     os_appearance_t appearance;
     os_appearance_get(&appearance);
     static os_appearance_t previous_appearance;
     static bool previous_appearance_valid;
+    static bool previous_clock_24_hour;
+    static char previous_date_format[OS_DATE_FORMAT_MAX];
     time_t now = 0;
     struct tm tm;
     bool valid = os_time_get_utc(&now) && localtime_r(&now, &tm) != NULL;
-    char clock[8], date[16];
+    char clock[16], date[24];
     valid = valid && tm.tm_year + 1900 >= 2020;
     if (valid) {
-        strftime(clock, sizeof(clock), "%H:%M", &tm);
-        strftime(date, sizeof(date), "%Y-%m-%d", &tm);
+        strftime(clock, sizeof(clock), cfg->clock_24_hour ? "%H:%M" : "%I:%M %p", &tm);
+        if (!strftime(date, sizeof(date), cfg->date_format, &tm))
+            strlcpy(date, "----:--:--", sizeof(date));
     } else {
-        strlcpy(clock, "--:--", sizeof(clock));
+        strlcpy(clock, cfg->clock_24_hour ? "--:--" : "--:-- --", sizeof(clock));
         strlcpy(date, "----:--:--", sizeof(date));
     }
     bool wallpaper_ready = os_wallpaper_ready();
@@ -288,10 +301,12 @@ static void render_home(void)
         strcmp(appearance.date.batch_url, previous_appearance.date.batch_url);
     bool clock_changed = !previous_text_rect_valid[0] || wallpaper_changed ||
                          font_change || clock_appearance_changed ||
-                         time_valid_changed || strcmp(clock, previous_clock);
+                          time_valid_changed || cfg->clock_24_hour != previous_clock_24_hour ||
+                          strcmp(clock, previous_clock);
     bool date_changed = !previous_text_rect_valid[1] || wallpaper_changed ||
                         font_change || date_appearance_changed ||
-                        time_valid_changed || strcmp(date, previous_date);
+                         time_valid_changed || strcmp(cfg->date_format, previous_date_format) ||
+                         strcmp(date, previous_date);
     if (clock_changed)
         (void)render_text_region(clock, 0, &appearance.clock);
     if (date_changed)
@@ -304,6 +319,8 @@ static void render_home(void)
     }
     previous_fonts_ready = fonts_ready;
     previous_appearance = appearance;
+    previous_clock_24_hour = cfg->clock_24_hour;
+    strlcpy(previous_date_format, cfg->date_format, sizeof(previous_date_format));
     previous_appearance_valid = true;
     previous_wallpaper_ready = wallpaper_ready;
     previous_wallpaper_generation = wallpaper_generation;
@@ -346,7 +363,8 @@ static void render_home(void)
             0x8DBF,
         };
         for (size_t i = 0; i < 3; ++i) {
-            os_display_rect(lefts[i], 5, 28, 26, MOCHA_BASE);
+            restore_wallpaper_rect(lefts[i], 5, 28, 26, home_region);
+            os_display_blit(lefts[i], 5, 28, 26, home_region);
             os_appearance_icon_t icon;
             bool found = os_appearance_icon_find(names[i], &icon);
             bool glyph_drawn = found &&
@@ -371,8 +389,12 @@ static void render_home(void)
                 }
             }
         }
-        os_display_rect(183, 8, 1, 20, 0x5ACE);
-        os_display_rect(211, 8, 1, 20, 0x5ACE);
+        restore_wallpaper_rect(183, 8, 1, 20, home_region);
+        for (int y = 8; y < 28; ++y) home_region[y - 8] = 0x5ACE;
+        os_display_blit(183, 8, 1, 20, home_region);
+        restore_wallpaper_rect(211, 8, 1, 20, home_region);
+        for (int y = 8; y < 28; ++y) home_region[y - 8] = 0x5ACE;
+        os_display_blit(211, 8, 1, 20, home_region);
         previous_wifi = (int)network;
         previous_time_sync = (int)synchronized;
         previous_status_drawn = true;
@@ -432,9 +454,12 @@ static void serial_command_task(void *arg)
             printf("wallpaper <https-url>   change wallpaper source\nstatus\n");
             printf("manifest <https-url>    change appearance/font manifest\n");
             printf("timezone <IANA-name>    select a supported IANA timezone\n");
+            printf("clock-format <12h|24h>  select clock format\n");
+            printf("date-format <format>    YYYY-MM-DD, DD/MM/YYYY, MM/DD/YYYY, DD.MM.YYYY, Mon DD, YYYY, DD Mon YYYY, Weekday Month DD, Weekday DD Mon\n");
             printf("time                    show UTC/local/DST/NTP diagnostics\n");
             printf("install <preconfigured|webui|serial>  select provisioning method\n");
 #ifdef ESSOS_DEV_DIAGNOSTICS
+            printf("assets                   show configured manifest URL\n");
             printf("brownout-demo           show warning safely and reboot normally\n");
             printf("statusbar-demo           cycle connecting/connected/disconnected indicators\n");
             printf("icon-gallery             show all seven official Nerd Font glyphs\n");
@@ -448,7 +473,8 @@ static void serial_command_task(void *arg)
             printf("%s\n", serial_authorized ? "Authorized" : "Authorization failed");
         } else if ((!strncmp(line, "wifi ", 5) || !strncmp(line, "wallpaper ", 10) ||
                     !strncmp(line, "manifest ", 9) || !strncmp(line, "install ", 8) ||
-                    !strncmp(line, "timezone ", 9)) &&
+                    !strncmp(line, "timezone ", 9) || !strncmp(line, "clock-format ", 13) ||
+                    !strncmp(line, "date-format ", 12)) &&
                    !serial_authorized) {
             printf("Authorize first with: auth <edit-password>\n");
         } else if (!strncmp(line, "wifi ", 5)) {
@@ -507,6 +533,23 @@ static void serial_command_task(void *arg)
                 printf("Manifest URL saved; refreshing appearance\n");
             }
             else printf("Could not save manifest URL\n");
+        } else if (!strncmp(line, "clock-format ", 13)) {
+            const char *format = line + 13;
+            if (strcmp(format, "12h") && strcmp(format, "24h")) {
+                puts("Use clock-format 12h or clock-format 24h");
+                continue;
+            }
+            os_config_t next = *cfg;
+            next.clock_24_hour = !strcmp(format, "24h");
+            esp_err_t err = os_network_update(cfg, &next, serial_edit_password);
+            printf("Clock format %s: %s\n", format, err == ESP_OK ? "saved" : "save failed");
+        } else if (!strncmp(line, "date-format ", 12)) {
+            const char *format = line + 12;
+            os_config_t next = *cfg;
+            strlcpy(next.date_format, format, sizeof(next.date_format));
+            esp_err_t err = os_network_update(cfg, &next, serial_edit_password);
+            printf("Date format %s: %s\n", format,
+                   err == ESP_OK ? "saved" : "invalid or save failed");
         } else if (!strncmp(line, "timezone ", 9)) {
             const char *zone = line + 9;
             if (!os_timezone_find(zone)) {
@@ -527,6 +570,36 @@ static void serial_command_task(void *arg)
                    (unsigned)esp_get_free_heap_size(),
                     (unsigned)esp_get_minimum_free_heap_size());
 #ifdef ESSOS_DEV_DIAGNOSTICS
+        } else if (!strcmp(line, "wifi-reconnect-demo")) {
+            bool started = os_network_test_disconnect();
+            printf("Wi-Fi reconnect exercise %s; watch wifi_retry stack watermark and connected status.\n",
+                   started ? "started" : "could not start (Wi-Fi not connected)");
+        } else if (!strcmp(line, "icon-gallery")) {
+            static const char *names[] = {
+                "nf-md-wifi", "nf-md-wifi_lock", "nf-md-wifi_lock_open",
+                "nf-md-wifi_cog", "nf-md-wifi_alert", "nf-md-wifi_sync",
+                "nf-md-connection",
+            };
+            static const uint32_t cps[] = {
+                0xF05A9, 0xF16BF, 0xF16C0, 0xF16BE, 0xF16B5, 0xF16C7, 0xF1616,
+            };
+            icon_gallery_active = true;
+            log_stack_watermark("icon-gallery-start");
+            for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+                os_appearance_icon_t icon;
+                bool found = os_appearance_icon_find(names[i], &icon);
+                bool prepared = found && os_font_icon_prepare(&icon);
+                os_display_fill(MOCHA_BASE);
+                bool drawn = prepared &&
+                    os_font_icon_draw(&icon, OS_LCD_W / 2, OS_LCD_H / 2, 0xFFFF);
+                printf("icon-gallery %s U+%05lX prepared=%d drawn=%d; inspect display\n",
+                       names[i], (unsigned long)cps[i], prepared, drawn);
+                vTaskDelay(pdMS_TO_TICKS(1400));
+                if (prepared) os_font_icon_release(&icon);
+            }
+            os_display_fill(MOCHA_BASE);
+            log_stack_watermark("icon-gallery-finished");
+            icon_gallery_active = false;
         } else if (!strcmp(line, "brownout-demo")) {
             printf("Showing brownout warning for five seconds; no voltage fault is simulated.\n");
             warning_demo_active = true;
@@ -547,34 +620,9 @@ static void serial_command_task(void *arg)
             }
             statusbar_test_mode = -1;
             printf("Restored live Wi-Fi status.\n");
-        } else if (!strcmp(line, "icon-gallery")) {
-            static const char *names[] = {
-                "nf-md-wifi", "nf-md-wifi_lock", "nf-md-wifi_lock_open",
-                "nf-md-wifi_cog", "nf-md-wifi_alert", "nf-md-wifi_sync",
-                "nf-md-connection",
-            };
-            static const uint32_t codepoints[] = {
-                0xF05A9, 0xF16BF, 0xF16C0, 0xF16BE, 0xF16B5, 0xF16C7, 0xF1616,
-            };
-            icon_gallery_active = true;
-            os_display_fill(MOCHA_BASE);
-            for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
-                os_appearance_icon_t icon;
-                bool found = os_appearance_icon_find(names[i], &icon);
-                bool prepared = found && os_font_icon_prepare(&icon);
-                bool drawn = prepared &&
-                    os_font_icon_draw(&icon, OS_LCD_W / 2, OS_LCD_H / 2, 0xFFFF);
-                printf("icon-gallery %s U+%05lX prepared=%d drawn=%d; inspect display\n",
-                       names[i], (unsigned long)codepoints[i], prepared, drawn);
-                vTaskDelay(pdMS_TO_TICKS(1400));
-                if (prepared) os_font_icon_release(&icon);
-                os_display_fill(MOCHA_BASE);
-            }
-            icon_gallery_active = false;
-        } else if (!strcmp(line, "wifi-reconnect-demo")) {
-            bool started = os_network_test_disconnect();
-            printf("Wi-Fi reconnect exercise %s; watch wifi_retry stack watermark and connected status.\n",
-                   started ? "started" : "could not start (Wi-Fi not connected)");
+        } else if (!strcmp(line, "assets")) {
+            printf("manifest=%s\n",
+                   cfg->appearance_manifest_url[0] ? cfg->appearance_manifest_url : "(missing)");
 #endif
         } else if (*line) printf("Unknown command. Type help.\n");
     }
@@ -652,7 +700,7 @@ static void app_worker_task(void *arg)
         static unsigned render_count;
         if (++render_count % 30 == 0) log_stack_watermark("normal-render");
         int64_t ui_start = esp_timer_get_time();
-        if (!icon_gallery_active) render_home();
+        if (!icon_gallery_active) render_home(&config);
         ESP_LOGI(TAG, "home render=%lld us", esp_timer_get_time() - ui_start);
         ESP_LOGI(TAG, "heap=%u min_heap=%u",
                  (unsigned)esp_get_free_heap_size(),

@@ -6,6 +6,8 @@ wifi_ssid=YOUR_WIFI_NAME
 wifi_password=YOUR_WIFI_PASSWORD
 # Supported IANA timezone; DST is automatic. See docs/timezones.md.
 timezone=Etc/UTC
+clock_format=24h
+date_format=%Y-%m-%d
 assets_repository=ramithu2024-blip/EsspressiveOS-assets
 assets_branch=main
 # Optional per-install override; normally the manifest resolves automatically

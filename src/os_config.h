@@ -10,6 +10,7 @@
 #define OS_ASSETS_REPO_MAX 96
 #define OS_ASSETS_BRANCH_MAX 64
 #define OS_TIMEZONE_MAX 64
+#define OS_DATE_FORMAT_MAX 24
 #define OS_EDIT_PASSWORD_MAX 128
 #define OS_DEFAULT_WALLPAPER_URL "https://raw.githubusercontent.com/ramithu2024-blip/EsspressiveOS-assets/main/storm-240x240-rgb565be.bin"
 #define OS_DEFAULT_MANIFEST_URL "https://raw.githubusercontent.com/ramithu2024-blip/EsspressiveOS-assets/main/appearance.json"
@@ -29,6 +30,8 @@ typedef struct {
     char assets_repository[OS_ASSETS_REPO_MAX];
     char assets_branch[OS_ASSETS_BRANCH_MAX];
     char timezone[OS_TIMEZONE_MAX];
+    char date_format[OS_DATE_FORMAT_MAX];
+    bool clock_24_hour;
     char edit_password[OS_EDIT_PASSWORD_MAX]; /* transient; never persisted */
     os_install_method_t install_method;
 } os_config_t;
