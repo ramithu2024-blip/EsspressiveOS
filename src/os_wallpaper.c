@@ -40,7 +40,77 @@ static int crop_x, crop_y, scaled_w, scaled_h;
 static uint16_t tilebuf[OS_LCD_W * 16];
 static int tilebuf_top, tilebuf_rows;
 static bool cache_write_failed;
+static int last_http_status;
 static void render_cached(void);
+
+static bool supported_http_error(int code)
+{
+    switch (code) {
+    case 400: case 401: case 403: case 404:
+    case 429: case 500: case 501: case 503: return true;
+    default: return false;
+    }
+}
+
+static void show_http_error_screen(int code)
+{
+    if (!supported_http_error(code)) return;
+    char url[192];
+    snprintf(url, sizeof(url),
+        "https://raw.githubusercontent.com/ramithu2024-blip/EsspressiveOS-assets/main/error-screens/http-%d.rgb565be",
+        code);
+    esp_http_client_config_t cfg = {
+        .url = url, .timeout_ms = 10000, .buffer_size = 1024,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) return;
+    esp_err_t err = esp_http_client_open(client, 0);
+    int64_t length = err == ESP_OK ? esp_http_client_fetch_headers(client) : -1;
+    int status = err == ESP_OK ? esp_http_client_get_status_code(client) : 0;
+    if (err != ESP_OK || status != 200 || length != OS_LCD_W * OS_LCD_H * 2) {
+        if (err != ESP_OK)
+            ESP_LOGW(TAG, "official HTTP error screen unavailable: %s",
+                     esp_err_to_name(err));
+        else
+            ESP_LOGW(TAG, "official HTTP error screen returned HTTP %d", status);
+        esp_http_client_cleanup(client);
+        return;
+    }
+    const char *path = "/littlefs/http-error-screen.tmp";
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return;
+    }
+    uint8_t row[OS_LCD_W * 2];
+    size_t total = 0;
+    while (total < OS_LCD_W * OS_LCD_H * 2) {
+        int n = esp_http_client_read(client, (char *)row, sizeof(row));
+        if (n <= 0 || (n & 1) || fwrite(row, 1, n, f) != (size_t)n) {
+            err = ESP_FAIL;
+            break;
+        }
+        total += (size_t)n;
+    }
+    if (fclose(f) != 0) err = ESP_FAIL;
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    if (err != ESP_OK || total != OS_LCD_W * OS_LCD_H * 2) {
+        unlink(path);
+        return;
+    }
+    f = fopen(path, "rb");
+    if (!f) return;
+    for (int y = 0; y < OS_LCD_H; ++y) {
+        if (fread(row, 1, sizeof(row), f) != sizeof(row)) break;
+        os_display_blit_rgb565_be(0, y, OS_LCD_W, 1, row);
+    }
+    fclose(f);
+    unlink(path);
+    ESP_LOGE(TAG, "asset request returned HTTP %d; displayed official error screen", code);
+}
 
 static bool is_rgb565_wallpaper(const char *url)
 {
@@ -128,6 +198,7 @@ static bool cached_url_matches(void)
 
 static esp_err_t download_jpeg(void)
 {
+    last_http_status = 0;
     esp_http_client_config_t cfg = {
         .url = wall_cfg->wallpaper_url,
         .timeout_ms = 30000,
@@ -142,6 +213,9 @@ static esp_err_t download_jpeg(void)
     int64_t length = esp_http_client_fetch_headers(client);
     int status = esp_http_client_get_status_code(client);
     if (status < 200 || status >= 300 || length > MAX_JPEG_BYTES) {
+        last_http_status = status;
+        if (status < 200 || status >= 300)
+            ESP_LOGE(TAG, "wallpaper request returned HTTP %d", status);
         esp_http_client_close(client); esp_http_client_cleanup(client);
         return ESP_ERR_INVALID_SIZE;
     }
@@ -186,6 +260,7 @@ static void render_system_rgb(void)
 
 static esp_err_t download_system_rgb(void)
 {
+    last_http_status = 0;
     esp_http_client_config_t cfg = {
         .url = wall_cfg->wallpaper_url,
         .timeout_ms = 30000,
@@ -202,6 +277,9 @@ static esp_err_t download_system_rgb(void)
     int64_t length = esp_http_client_fetch_headers(client);
     int status = esp_http_client_get_status_code(client);
     if (status < 200 || status >= 300 || length != SYSTEM_RGB_BYTES) {
+        last_http_status = status;
+        if (status < 200 || status >= 300)
+            ESP_LOGE(TAG, "wallpaper request returned HTTP %d", status);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
         return ESP_ERR_INVALID_SIZE;
@@ -228,7 +306,7 @@ static esp_err_t download_system_rgb(void)
         have += (size_t)n;
         total += (size_t)n;
         if (have == sizeof(row)) {
-            os_display_blit_rgb565_be(0, y++, OS_LCD_W, 1, row);
+            ++y;
             have = 0;
         }
     }
@@ -237,10 +315,10 @@ static esp_err_t download_system_rgb(void)
     esp_http_client_cleanup(client);
     if (err == ESP_OK && total == SYSTEM_RGB_BYTES && y == OS_LCD_H &&
         rename(SYSTEM_RGB_TEMP, SYSTEM_RGB_FILE) == 0) {
-        ++wallpaper_generation;
         if (!remember_cache_url())
             ESP_LOGW(TAG, "could not persist system wallpaper cache URL");
         ESP_LOGI(TAG, "RGB565 system wallpaper streamed: %u bytes", (unsigned)total);
+        render_system_rgb();
         return ESP_OK;
     }
     unlink(SYSTEM_RGB_TEMP);
@@ -438,6 +516,8 @@ refresh_appearance:
         }
         int64_t dl0 = esp_timer_get_time();
         err = download_system_rgb();
+        if (err != ESP_OK && last_http_status)
+            show_http_error_screen(last_http_status);
         ESP_LOGI(TAG, "RGB565 wallpaper transfer %lld ms (%s)",
                  (esp_timer_get_time() - dl0) / 1000, esp_err_to_name(err));
         ready = err == ESP_OK;
@@ -456,6 +536,8 @@ refresh_appearance:
     }
     int64_t dl0 = esp_timer_get_time();
     err = download_jpeg();
+    if (err != ESP_OK && last_http_status)
+        show_http_error_screen(last_http_status);
     ESP_LOGI(TAG, "download: %lld ms (%s)", (esp_timer_get_time()-dl0)/1000, esp_err_to_name(err));
     if (err == ESP_OK) err = decode_and_cache();
     ready = err == ESP_OK;

@@ -8,6 +8,9 @@
 #include "esp_timer.h"
 #include "esp_ota_ops.h"
 #include "esp_system.h"
+#include "esp_app_desc.h"
+#include "esp_chip_info.h"
+#include "esp_mac.h"
 #include "esp_heap_caps.h"
 #include <stdlib.h>
 #include "nvs_flash.h"
@@ -463,7 +466,7 @@ static void serial_command_task(void *arg)
     char line[384];
     char serial_edit_password[OS_EDIT_PASSWORD_MAX] = {0};
     bool serial_authorized = !os_config_edit_password_required();
-    printf("\nEsspressive OS serial commands: help | debug | auth <edit-password> | auth-reset | wifi <ssid> <password> | wallpaper <https-url> | manifest <https-url> | timezone <IANA-name> | time | status\n");
+    printf("\nEspOS serial commands: help | debug | auth <edit-password> | auth-reset | device | wifi <ssid> <password> | wallpaper <https-url> | manifest <https-url> | timezone <IANA-name> | time | status\n");
     while (1) {
         if (!serial_read_command(line, sizeof(line))) continue;
         if (!strcmp(line, "help")) {
@@ -471,6 +474,7 @@ static void serial_command_task(void *arg)
             printf("exit                   leave debug mode (Ctrl+C also exits)\n");
             printf("auth <edit-password>  authorize serial settings until reboot\n");
             printf("auth-reset            clear edit-password only (local USB recovery)\n");
+            printf("device                print stable device identity and protocol metadata\n");
             printf("wifi <ssid> <password>  serial provisioning; saves to NVS\n");
             printf("wallpaper <https-url>   change wallpaper source\nstatus\n");
             printf("manifest <https-url>    change appearance/font manifest\n");
@@ -492,6 +496,18 @@ static void serial_command_task(void *arg)
             serial_debug_mode = true;
             esp_log_level_set("*", ESP_LOG_INFO);
             ESP_LOGI(TAG, "debug mode enabled; timestamps and severity are included");
+        } else if (!strcmp(line, "device")) {
+            uint8_t mac[6];
+            esp_chip_info_t chip = {0};
+            esp_read_mac(mac, ESP_MAC_WIFI_STA);
+            esp_chip_info(&chip);
+            const esp_app_desc_t *app = esp_app_get_description();
+            printf("{\"protocol_version\":1,\"device_id\":\"%02x%02x%02x%02x%02x%02x\","
+                   "\"hardware_profile\":\"esp32-c3-gc9a01-cst816d\","
+                   "\"chip_model\":\"ESP32-C3\",\"chip_revision\":%u,"
+                   "\"firmware_version\":\"%s\"}\n",
+                   mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+                   (unsigned)chip.revision, app->version);
         } else if (!strcmp(line, "exit") && serial_debug_mode) {
             serial_debug_mode = false;
             esp_log_level_set("*", ESP_LOG_WARN);

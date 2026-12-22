@@ -6,6 +6,11 @@ provisioning page:
 * `GET /api/v1/settings` returns JSON with `version`, `ssid`,
   `wallpaper_url`, `appearance_manifest_url`, `assets_repository`,
   `assets_branch`, `timezone`, and `edit_password_required`.
+* `GET /api/v1/device` returns non-secret discovery metadata: protocol version,
+  a stable per-device eFuse MAC identifier, hardware profile, chip model and
+  revision, and firmware version. This endpoint is currently exposed only by
+  the first-boot recovery HTTP server; it is not an authenticated companion
+  session channel.
 * `PUT /api/v1/settings` currently returns `403` on the recovery HTTP server.
   It will not read a request body or accept an edit password over plaintext
   HTTP. Writes require the future paired, per-device HTTPS interface. The
@@ -27,8 +32,9 @@ Cached wallpaper, manifest, and font assets now use SHA-256 content digests as
 cache integrity/identity sidecars. Existing cache files without a digest remain
 usable and are not erased as part of normal startup or update.
 
-Legacy `POST /save` is limited to first-time recovery provisioning. It rejects
-requests once Wi-Fi is configured or edit-password protection is enabled.
+The recovery `POST /save` endpoint rejects every request before reading its
+body because the AP and HTTP server do not provide authenticated encryption.
+Use USB serial for current Wi-Fi configuration.
 Serial settings changes require `auth <edit-password>` first when password
 protection is enabled.
 
@@ -40,6 +46,5 @@ record does not enable password protection.
 
 **Transport limitation:** this existing recovery server is HTTP, not TLS.
 Edit-password values are PBKDF2-HMAC-SHA-256 (12,000 iterations, random
-16-byte salt) hashed before NVS storage. API writes are disabled over HTTP;
-the legacy form is available only for initial provisioning. Do not use the
-recovery server across an untrusted network.
+16-byte salt) hashed before NVS storage. API writes and form submissions are
+disabled over HTTP. Do not use the recovery server across an untrusted network.

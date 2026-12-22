@@ -72,13 +72,13 @@ removes the staged plaintext file after a successful NVS commit. Missing keys
 do not clear saved credentials or settings. **Do not run `uploadfs` for routine
 configuration or firmware updates.**
 
-If Wi-Fi has not been configured, connect to the board's `EssOS-Setup` access
-point and open <http://192.168.4.1/>. The WebUI saves Wi-Fi, timezone, assets
-repository and branch directly to NVS; no filesystem upload is required.
-This plain-HTTP form is limited to first-time recovery provisioning. Once
-Wi-Fi is configured, it rejects writes; `PUT /api/v1/settings` likewise
-returns 403 until paired HTTPS is available. Do not submit edit passwords
-over HTTP.
+When Wi-Fi is not configured, the device scans nearby networks and starts an
+`espos-setup` access point, adding a numeric suffix when that SSID is already
+visible. The recovery page is intentionally read-only: it rejects writes before
+reading request bodies because the AP and HTTP server do not provide an
+authenticated encrypted transport. It stops after the station successfully
+connects. Until authenticated pairing is implemented, use physical USB serial
+for Wi-Fi provisioning; never send credentials over the open setup AP.
 Serial commands are also available at 115200 baud:
 
 ```text
@@ -129,10 +129,17 @@ Regular date. The firmware includes only a small recovery font.
 Status icons use official Nerd Fonts glyphs rendered to compact antialiased
 batches. The generator checks selected text-font coverage and automatically
 uses FantasqueSansM Nerd Font as the icon fallback when required; an explicit
-`icon_font` override is available. Only `nf-md-wifi_sync`, `nf-md-wifi_alert`,
-and `nf-md-wifi_cog` batches persist in LittleFS. Other icon batches are fetched on
-demand, held temporarily in RAM, and released when no longer needed. The ESP32
+`icon_font` override is available. Status palettes are separate HTTPS JSON
+resources; the device fetches the active clock/date/Wi-Fi colour values only.
+The ESP32
 never downloads or stores a complete Nerd Font.
+
+The recovery server exposes `GET /api/v1/device` with a stable eFuse-MAC
+identifier, `esp32-c3-gc9a01-cst816d` hardware profile, chip revision, firmware
+version and protocol version. It is not a secure discovery/session endpoint.
+`PUT /api/v1/settings` remains disabled on the plaintext recovery server. The
+current firmware does not yet implement the authenticated EspOS Tether session,
+USB GUI provisioning, backup/restore, or the interactive touch-first setup.
 
 The canonical assets repository, generator, schema, font notices, and detailed
 customization/forking guide are at

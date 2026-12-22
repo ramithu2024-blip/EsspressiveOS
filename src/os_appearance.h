@@ -24,6 +24,7 @@ typedef struct {
 typedef struct {
     uint8_t size;
     uint16_t color;
+    char color_key[16];
     uint8_t center_x;
     uint8_t center_y;
 } os_appearance_icon_style_t;
@@ -32,6 +33,7 @@ typedef struct {
     char family[OS_APPEARANCE_FACE_NAME];
     char weight[OS_APPEARANCE_WEIGHT];
     char batch_url[OS_APPEARANCE_URL];
+    char color_key[16];
     uint8_t size;
     uint16_t color;
     uint8_t center_x;
@@ -40,6 +42,7 @@ typedef struct {
 
 typedef struct {
     char wallpaper_url[OS_URL_MAX];
+    char palette_url[OS_APPEARANCE_URL];
     uint32_t font_cache_limit_bytes;
     os_appearance_face_t clock;
     os_appearance_face_t date;

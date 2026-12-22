@@ -185,15 +185,28 @@ static bool parse_color(const char *text, uint16_t *color)
     return true;
 }
 
+static bool parse_color_spec(const char *begin, const char *end, const char *key,
+                             uint16_t *color, char *color_key, size_t key_cap)
+{
+    char text[16] = {0};
+    if (!json_string(begin, end, key, text, sizeof(text), false)) return false;
+    if (text[0] == '#') return parse_color(text, color);
+    if (!color_key || !key_cap || !text[0]) return false;
+    for (const char *p = text; *p; ++p)
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '_'))
+            return false;
+    strlcpy(color_key, text, key_cap);
+    return true;
+}
+
 static bool parse_icon_style(const char *begin, const char *end,
                              os_appearance_icon_style_t *style)
 {
     uint32_t value;
-    char color[8];
     if (!json_uint(begin, end, "size", 1, 64, &value)) return false;
     style->size = (uint8_t)value;
-    if (!json_string(begin, end, "color", color, sizeof(color), false) ||
-        !parse_color(color, &style->color) ||
+    if (!parse_color_spec(begin, end, "color", &style->color,
+                          style->color_key, sizeof(style->color_key)) ||
         !json_uint(begin, end, "center_x", 0, 239, &value)) return false;
     style->center_x = (uint8_t)value;
     if (!json_uint(begin, end, "center_y", 0, 239, &value)) return false;
@@ -223,20 +236,21 @@ static bool parse_status_bar(const char *json, os_appearance_t *out)
 static bool parse_face(const char *begin, const char *end, os_appearance_face_t *face)
 {
     uint32_t value;
-    char color[8];
     memset(face, 0, sizeof(*face));
     if (!json_string(begin, end, "family", face->family, sizeof(face->family), false) ||
         !json_string(begin, end, "weight", face->weight, sizeof(face->weight), false) ||
         !json_string(begin, end, "batch_url", face->batch_url, sizeof(face->batch_url), false) ||
-        !json_string(begin, end, "color", color, sizeof(color), false) ||
+        !parse_color_spec(begin, end, "color", &face->color,
+                          face->color_key, sizeof(face->color_key)) ||
         strncmp(face->batch_url, "https://", 8) ||
-        !parse_color(color, &face->color) ||
         !json_uint(begin, end, "size", 1, 64, &value)) return false;
     face->size = (uint8_t)value;
     if (!json_uint(begin, end, "center_x", 0, 239, &value)) return false;
     face->center_x = (uint8_t)value;
     if (!json_uint(begin, end, "baseline_y", 0, 239, &value)) return false;
     face->baseline_y = (uint8_t)value;
+    if (face->color_key[0])
+        face->color = !strcmp(face->color_key, "date") ? 0xAD79 : 0xCEBE;
     return true;
 }
 
@@ -254,6 +268,9 @@ static bool parse_manifest(const char *json, os_appearance_t *out)
                    MANIFEST_MIN_CACHE, MANIFEST_MAX_CACHE, &cache_limit) ||
         !json_string(json, root_end, "wallpaper_url", out->wallpaper_url,
                      sizeof(out->wallpaper_url), true) ||
+        !json_string(json, root_end, "palette_url", out->palette_url,
+                     sizeof(out->palette_url), true) ||
+        (out->palette_url[0] && strncmp(out->palette_url, "https://", 8)) ||
         (out->wallpaper_url[0] && strncmp(out->wallpaper_url, "https://", 8)) ||
         !parse_face(clock, clock_end, &out->clock) ||
         !parse_face(date, date_end, &out->date) ||
@@ -271,6 +288,85 @@ static bool parse_manifest(const char *json, os_appearance_t *out)
         current_icon_count = pending_icon_count;
     }
     out->font_cache_limit_bytes = cache_limit;
+    return true;
+}
+
+static bool fetch_json(const char *url, char *text, size_t capacity)
+{
+    esp_http_client_config_t cfg = {
+        .url = url, .timeout_ms = 12000, .buffer_size = 512,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) return false;
+    esp_err_t err = esp_http_client_open(client, 0);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "HTTPS asset request failed (%s)", esp_err_to_name(err));
+        esp_http_client_cleanup(client);
+        return false;
+    }
+    int64_t length = esp_http_client_fetch_headers(client);
+    int status = esp_http_client_get_status_code(client);
+    if (status < 200 || status >= 300 || length >= (int64_t)capacity) {
+        ESP_LOGW(TAG, "HTTPS asset returned HTTP %d", status);
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return false;
+    }
+    size_t used = 0;
+    while (used + 1 < capacity) {
+        int n = esp_http_client_read(client, text + used, capacity - used - 1);
+        if (n < 0) { err = ESP_FAIL; break; }
+        if (!n) break;
+        used += (size_t)n;
+    }
+    text[used] = 0;
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    return err == ESP_OK && used && (length < 0 || used == (size_t)length);
+}
+
+static bool load_palette(os_appearance_t *appearance)
+{
+    if (!appearance->palette_url[0]) return true;
+    char palette[1536], value_json[128], urls[4][OS_APPEARANCE_URL] = {{0}};
+    if (!fetch_json(appearance->palette_url, palette, sizeof(palette))) return false;
+    const char *colors_end = NULL;
+    const char *colors = object_for(palette, "colors", &colors_end);
+    if (!colors) return false;
+    static const char *const needed[] = {"clock", "date", "wifi"};
+    for (size_t i = 0; i < sizeof(needed) / sizeof(needed[0]); ++i) {
+        const char *p = value_for(colors, colors_end, needed[i]);
+        if (!p || *p != '"') return false;
+        ++p;
+        size_t n = 0;
+        while (*p && *p != '"' && n + 1 < sizeof(urls[i])) {
+            if (*p == '\\' || (unsigned char)*p < 0x20) return false;
+            urls[i][n++] = *p++;
+        }
+        urls[i][n] = 0;
+        if (!urls[i][0] || strncmp(urls[i], "https://", 8)) return false;
+    }
+    os_appearance_face_t *faces[] = {&appearance->clock, &appearance->date};
+    os_appearance_icon_style_t *styles[] = {&appearance->status_wifi};
+    const char *keys[] = {"clock", "date", "wifi"};
+    uint16_t *destinations[] = {
+        &faces[0]->color, &faces[1]->color, &styles[0]->color
+    };
+    char *references[] = {
+        faces[0]->color_key, faces[1]->color_key, styles[0]->color_key
+    };
+    for (size_t i = 0; i < 3; ++i) {
+        if (strcmp(references[i], keys[i])) continue;
+        if (!fetch_json(urls[i], value_json, sizeof(value_json))) return false;
+        const char *end = value_json + strlen(value_json);
+        char hex[8];
+        uint32_t schema;
+        if (!json_uint(value_json, end, "schema", 1, 1, &schema) ||
+            !json_string(value_json, end, "value", hex, sizeof(hex), false) ||
+            !parse_color(hex, destinations[i])) return false;
+    }
+    ESP_LOGI(TAG, "active palette values loaded (clock, date, Wi-Fi)");
     return true;
 }
 
@@ -352,6 +448,8 @@ static bool download_manifest(const char *url)
         ESP_LOGW(TAG, "manifest download failed validation; retaining last working config");
         return false;
     }
+    if (!load_palette(&parsed))
+        ESP_LOGW(TAG, "palette unavailable; retaining safe built-in contrast colours");
     if (rename(MANIFEST_TEMP, MANIFEST_PATH) != 0) {
         unlink(MANIFEST_TEMP);
         return false;
