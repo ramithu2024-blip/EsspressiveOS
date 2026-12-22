@@ -33,13 +33,14 @@ static volatile bool serial_debug_mode;
 static const uint16_t MOCHA_BASE = 0x18E5;
 #define HOME_STRIP_ROWS 8
 static uint16_t home_region[OS_LCD_W * HOME_STRIP_ROWS];
-static os_font_rect_t previous_text_rect[2];
-static bool previous_text_rect_valid[2];
+static os_font_rect_t previous_text_rect[3];
+static bool previous_text_rect_valid[3];
 static bool previous_wallpaper_ready;
 static uint32_t previous_wallpaper_generation;
 static char previous_clock[16];
 static char previous_date[24];
 static int previous_time_valid = -1;
+static void restore_wallpaper_rect(int x, int y, int w, int h, uint16_t *pixels);
 static int previous_wifi = -1;
 static bool previous_status_drawn;
 static char previous_status_icon_name[OS_APPEARANCE_ICON_NAME];
@@ -219,7 +220,7 @@ static bool render_text_region(const char *text, unsigned face_id,
     int pixel = face->size >= 48 ? 5 : 2;
     if (!antialiased) {
         os_font_rect_t ink = {0, -7 * pixel, ((int)strlen(text) * 6 - 1) * pixel, 7 * pixel};
-        if (!os_text_layout(&ink, face->center_x, face->baseline_y, face_id == 0, &layout))
+        if (!os_text_layout(&ink, face->center_x, face->baseline_y, false, &layout))
             return false;
     }
     os_font_rect_t target = layout.rect;
@@ -266,6 +267,74 @@ static bool render_text_region(const char *text, unsigned face_id,
     return true;
 }
 
+static void clear_previous_text(unsigned face_id)
+{
+    if (!previous_text_rect_valid[face_id]) return;
+    os_font_rect_t rect = previous_text_rect[face_id];
+    for (int y = rect.y; y < rect.y + rect.h; y += HOME_STRIP_ROWS) {
+        int rows = rect.y + rect.h - y;
+        if (rows > HOME_STRIP_ROWS) rows = HOME_STRIP_ROWS;
+        restore_wallpaper_rect(rect.x, y, rect.w, rows, home_region);
+        (void)os_display_blit(rect.x, y, rect.w, rows, home_region);
+    }
+    previous_text_rect_valid[face_id] = false;
+}
+
+static bool render_clock_group(const char *clock, int hour, bool valid,
+                               const os_appearance_t *appearance)
+{
+    char meridiem_text[3] = {0};
+    if (valid) {
+        int normalized = hour % 24;
+        if (normalized < 0) normalized += 24;
+        strlcpy(meridiem_text, normalized < 12 ? "AM" : "PM", sizeof(meridiem_text));
+    } else if (strstr(clock, "--")) {
+        strlcpy(meridiem_text, "--", sizeof(meridiem_text));
+    }
+
+    os_appearance_face_t main_face = appearance->clock;
+    main_face.center_x = 120;
+    os_text_layout_t main_layout;
+    bool main_measured = os_font_measure(0, &main_face, clock, &main_layout);
+    int main_width = main_measured ? main_layout.rect.w :
+                     ((int)strlen(clock) * 6 - 1) * (main_face.size >= 48 ? 5 : 2);
+
+    os_appearance_face_t small_face = appearance->clock;
+    small_face.size = appearance->meridiem.size;
+    small_face.color = appearance->meridiem.color;
+    small_face.center_x = 120;
+    strlcpy(small_face.batch_url, appearance->meridiem.batch_url,
+            sizeof(small_face.batch_url));
+    int small_width = 0;
+    if (meridiem_text[0]) {
+        os_text_layout_t small_layout;
+        if (os_font_meridiem_ready() &&
+            os_font_measure(2, &small_face, meridiem_text, &small_layout))
+            small_width = small_layout.rect.w;
+        else
+            small_width = ((int)strlen(meridiem_text) * 6 - 1) * 2;
+    }
+    int spacing = meridiem_text[0] ? appearance->meridiem.spacing : 0;
+    int total = main_width + spacing + small_width;
+    int group_center = appearance->clock.center_x;
+    int left = group_center - total / 2;
+    int main_center = left + main_width / 2;
+    if (main_center < 0) main_center = 0;
+    if (main_center >= OS_LCD_W) main_center = OS_LCD_W - 1;
+    main_face.center_x = (uint8_t)main_center;
+    bool ok = render_text_region(clock, 0, &main_face);
+    if (!meridiem_text[0]) {
+        clear_previous_text(2);
+        return ok;
+    }
+    int small_center = left + main_width + spacing + small_width / 2;
+    if (small_center < 0) small_center = 0;
+    if (small_center >= OS_LCD_W) small_center = OS_LCD_W - 1;
+    small_face.center_x = (uint8_t)small_center;
+    bool small_ok = render_text_region(meridiem_text, 2, &small_face);
+    return ok && small_ok;
+}
+
 static void restore_wallpaper_rect(int x, int y, int w, int h, uint16_t *pixels)
 {
     if (os_wallpaper_ready() && os_wallpaper_read_region(x, y, w, h, pixels))
@@ -292,7 +361,7 @@ static void render_home(const os_config_t *cfg)
         if (!strftime(date, sizeof(date), cfg->date_format, &tm))
             strlcpy(date, "----:--:--", sizeof(date));
     } else {
-        strlcpy(clock, cfg->clock_24_hour ? "--:--" : "--:-- --", sizeof(clock));
+        strlcpy(clock, "--:--", sizeof(clock));
         strlcpy(date, "----:--:--", sizeof(date));
     }
     bool wallpaper_ready = os_wallpaper_ready();
@@ -300,7 +369,8 @@ static void render_home(const os_config_t *cfg)
     bool wallpaper_changed = wallpaper_ready != previous_wallpaper_ready ||
         wallpaper_generation != previous_wallpaper_generation;
     bool time_valid_changed = valid != (previous_time_valid != 0);
-    bool fonts_ready = os_font_is_ready(0) && os_font_is_ready(1);
+    bool fonts_ready = os_font_is_ready(0) && os_font_is_ready(1) &&
+                       os_font_meridiem_ready();
     static bool previous_fonts_ready;
     bool font_change = fonts_ready != previous_fonts_ready;
     bool clock_appearance_changed = !previous_appearance_valid ||
@@ -310,7 +380,11 @@ static void render_home(const os_config_t *cfg)
         appearance.clock.baseline_y != previous_appearance.clock.baseline_y ||
         strcmp(appearance.clock.family, previous_appearance.clock.family) ||
         strcmp(appearance.clock.weight, previous_appearance.clock.weight) ||
-        strcmp(appearance.clock.batch_url, previous_appearance.clock.batch_url);
+        strcmp(appearance.clock.batch_url, previous_appearance.clock.batch_url) ||
+        appearance.meridiem.size != previous_appearance.meridiem.size ||
+        appearance.meridiem.spacing != previous_appearance.meridiem.spacing ||
+        appearance.meridiem.color != previous_appearance.meridiem.color ||
+        strcmp(appearance.meridiem.batch_url, previous_appearance.meridiem.batch_url);
     bool date_appearance_changed = !previous_appearance_valid ||
         appearance.date.size != previous_appearance.date.size ||
         appearance.date.color != previous_appearance.date.color ||
@@ -320,14 +394,21 @@ static void render_home(const os_config_t *cfg)
         strcmp(appearance.date.weight, previous_appearance.date.weight) ||
         strcmp(appearance.date.batch_url, previous_appearance.date.batch_url);
     bool clock_changed = !previous_text_rect_valid[0] || wallpaper_changed ||
-                         font_change || clock_appearance_changed ||
-                          time_valid_changed || cfg->clock_24_hour != previous_clock_24_hour ||
+                          font_change || clock_appearance_changed ||
+                          !previous_appearance_valid ||
+                          appearance.meridiem.size != previous_appearance.meridiem.size ||
+                          appearance.meridiem.spacing != previous_appearance.meridiem.spacing ||
+                          appearance.meridiem.color != previous_appearance.meridiem.color ||
+                          strcmp(appearance.meridiem.batch_url,
+                                 previous_appearance.meridiem.batch_url) ||
+                           time_valid_changed || cfg->clock_24_hour != previous_clock_24_hour ||
                           strcmp(clock, previous_clock);
     bool date_changed = !previous_text_rect_valid[1] || wallpaper_changed ||
                         font_change || date_appearance_changed ||
                          time_valid_changed || strcmp(cfg->date_format, previous_date_format) ||
                          strcmp(date, previous_date);
-    if (clock_changed && !render_text_region(clock, 0, &appearance.clock))
+    if (clock_changed && !render_clock_group(clock, valid ? tm.tm_hour : -1,
+                                             valid, &appearance))
         previous_text_rect_valid[0] = false;
     if (date_changed && !render_text_region(date, 1, &appearance.date))
         previous_text_rect_valid[1] = false;
@@ -388,7 +469,7 @@ static void render_home(const os_config_t *cfg)
             (void)os_display_blit(0, y, OS_LCD_W, HOME_STRIP_ROWS, home_region);
         }
         if (previous_text_rect_valid[0] && previous_text_rect[0].y < 64)
-            (void)render_text_region(clock, 0, &appearance.clock);
+            (void)render_clock_group(clock, valid ? tm.tm_hour : -1, valid, &appearance);
         if (previous_text_rect_valid[1] && previous_text_rect[1].y < 64)
             (void)render_text_region(date, 1, &appearance.date);
         if (wifi_icon_found && wifi_icon.size == wifi_style.size &&
@@ -843,7 +924,7 @@ static void app_worker_task(void *arg)
                 for (int hour = 0; hour < 24; ++hour) {
                     char clock[9];
                     os_clock_format(clock, hour, 0, format != 0);
-                    if (render_text_region(clock, 0, &appearance.clock)) ++rendered;
+                    if (render_clock_group(clock, hour, true, &appearance)) ++rendered;
                     vTaskDelay(1);
                 }
             }

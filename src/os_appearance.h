@@ -41,10 +41,19 @@ typedef struct {
 } os_appearance_face_t;
 
 typedef struct {
+    char batch_url[OS_APPEARANCE_URL];
+    char color_key[16];
+    uint8_t size;
+    uint8_t spacing;
+    uint16_t color;
+} os_appearance_meridiem_t;
+
+typedef struct {
     char wallpaper_url[OS_URL_MAX];
     char palette_url[OS_APPEARANCE_URL];
     uint32_t font_cache_limit_bytes;
     os_appearance_face_t clock;
+    os_appearance_meridiem_t meridiem;
     os_appearance_face_t date;
     os_appearance_icon_style_t status_wifi;
     os_appearance_icon_style_t status_companion;

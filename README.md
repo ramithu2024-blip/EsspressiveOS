@@ -140,7 +140,11 @@ the device deletes it only after the configured pack's clock/date fonts and
 wallpaper are ready. A serial preview uses temporary pixel files with no URL
 metadata. They are discarded when replaced, reset to the pack, or at boot.
 The included default uses a 64 px Fantasque Sans Mono Bold clock and a 20 px
-Regular date. The firmware includes only a small recovery font.
+Regular date. In 12-hour mode, AM/PM is a separate baseline-aligned font batch;
+the manifest controls its size, colour, and spacing. Its default size is 25% of
+the clock size, and the combined clock/meridiem group is centred without
+shrinking the configured clock font. The firmware includes only a small
+recovery font.
 
 Status icons use official Nerd Fonts glyphs rendered to compact antialiased
 batches. The generator checks selected text-font coverage and automatically

@@ -11,7 +11,7 @@ void os_clock_format(char text[9], int hour, int minute, bool clock_24_hour)
 {
     unsigned h = (unsigned)hour % 24, m = (unsigned)minute % 60;
     if (clock_24_hour) snprintf(text, 9, "%02u:%02u", h, m);
-    else snprintf(text, 9, "%02u:%02u %s", h % 12 ? h % 12 : 12, m, h < 12 ? "AM" : "PM");
+    else snprintf(text, 9, "%02u:%02u", h % 12 ? h % 12 : 12, m);
 }
 
 int os_text_scale(int coordinate, int scale)

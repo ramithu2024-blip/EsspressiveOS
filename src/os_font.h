@@ -21,6 +21,7 @@ bool os_text_layout(const os_font_rect_t *ink, int center_x, int baseline,
 void os_font_init(void);
 void os_font_load_cached(const os_appearance_t *appearance);
 bool os_font_prepare(const os_appearance_t *appearance);
+bool os_font_meridiem_ready(void);
 bool os_font_is_ready(unsigned face_id);
 bool os_font_measure(unsigned face_id, const os_appearance_face_t *face,
                      const char *text, os_text_layout_t *layout);

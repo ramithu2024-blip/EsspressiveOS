@@ -23,14 +23,17 @@
 #define FONT_MAX_CACHE_BYTES (1024 * 1024)
 
 static const char *TAG = "font";
-static const char *font_paths[2] = {"/littlefs/font-clock.bmf", "/littlefs/font-date.bmf"};
+static const char *font_paths[3] = {
+    "/littlefs/font-clock.bmf", "/littlefs/font-date.bmf",
+    "/littlefs/font-meridiem.bmf",
+};
 static uint8_t font_blob[FONT_MAX_BATCH_BYTES];
 static SemaphoreHandle_t font_mutex;
-static unsigned active_face = 2;
+static unsigned active_face = 3;
 static uint32_t cache_limit = 128 * 1024;
 static uint32_t access_clock;
-static uint32_t last_access[2];
-static bool face_ready[2];
+static uint32_t last_access[3];
+static bool face_ready[3];
 static uint8_t active_size;
 static char active_url[OS_APPEARANCE_URL];
 #define ICON_RAM_MAX_BYTES 4096
@@ -329,12 +332,13 @@ static bool load_batch(unsigned id, const os_appearance_face_t *face)
     return ok;
 }
 
-bool os_font_is_ready(unsigned face_id) { return face_id < 2 && face_ready[face_id]; }
+bool os_font_is_ready(unsigned face_id) { return face_id < 3 && face_ready[face_id]; }
+bool os_font_meridiem_ready(void) { return face_ready[2]; }
 
 static size_t cache_usage(void)
 {
     size_t total = 0;
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned i = 0; i < 3; ++i) {
         struct stat st;
         if (stat(font_paths[i], &st) == 0 && st.st_size > 0)
             total += (size_t)st.st_size;
@@ -358,15 +362,17 @@ static size_t cache_usage(void)
 
 static void evict_lru(unsigned except)
 {
-    unsigned victim = last_access[0] <= last_access[1] ? 0 : 1;
-    if (victim == except) victim = 1 - victim;
-    if (active_face == victim) active_face = 2;
+    unsigned victim = 0;
+    for (unsigned i = 1; i < 3; ++i)
+        if (i != except && last_access[i] < last_access[victim]) victim = i;
+    if (victim == except) victim = (except + 1) % 3;
+    if (active_face == victim) active_face = 3;
     unlink(font_paths[victim]);
     char path[48];
     snprintf(path, sizeof(path), "%s.url", font_paths[victim]);
     unlink(path);
     ESP_LOGI(TAG, "evicted %s font batch to respect LittleFS cache limit",
-             victim == 0 ? "clock" : "date");
+             victim == 0 ? "clock" : victim == 1 ? "date" : "meridiem");
 }
 
 static bool validate_batch_file(const char *path, uint8_t size, size_t len)
@@ -461,8 +467,8 @@ static bool fetch_batch(unsigned id, const os_appearance_face_t *face)
         return false;
     }
 
-    const char *temp = id == 0 ? "/littlefs/font-clock.bmf.tmp" :
-                                 "/littlefs/font-date.bmf.tmp";
+    char temp[48];
+    snprintf(temp, sizeof(temp), "%s.tmp", font_paths[id]);
     FILE *f = fopen(temp, "wb");
     if (!f) {
         esp_http_client_close(client);
@@ -538,9 +544,9 @@ static bool fetch_batch(unsigned id, const os_appearance_face_t *face)
         unlink(digest_temp);
         return false;
     }
-    active_face = 2;
+    active_face = 3;
     ESP_LOGI(TAG, "cached %s font batch (%u bytes)",
-             id == 0 ? "clock" : "date", (unsigned)total);
+             id == 0 ? "clock" : id == 1 ? "date" : "meridiem", (unsigned)total);
     return true;
 }
 
@@ -555,14 +561,15 @@ static bool ensure_batch(unsigned id, const os_appearance_face_t *face)
     }
     bool fetched = fetch_batch(id, face);
     if (!fetched)
-        ESP_LOGW(TAG, "%s batch fetch failed", id == 0 ? "clock" : "date");
+        ESP_LOGW(TAG, "%s batch fetch failed",
+                 id == 0 ? "clock" : id == 1 ? "date" : "meridiem");
     return fetched && load_batch(id, face);
 }
 
 void os_font_init(void)
 {
-    active_face = 2;
-    face_ready[0] = face_ready[1] = false;
+    active_face = 3;
+    memset(face_ready, 0, sizeof(face_ready));
     if (!font_mutex) font_mutex = xSemaphoreCreateMutex();
 }
 
@@ -574,6 +581,13 @@ void os_font_load_cached(const os_appearance_t *appearance)
     for (unsigned i = 0; i < 2; ++i)
         if (read_cache_url(i, faces[i]->batch_url) && load_batch(i, faces[i]))
             face_ready[i] = true;
+    os_appearance_face_t meridiem = appearance->clock;
+    meridiem.size = appearance->meridiem.size;
+    strlcpy(meridiem.batch_url, appearance->meridiem.batch_url,
+            sizeof(meridiem.batch_url));
+    if (meridiem.batch_url[0] &&
+        read_cache_url(2, meridiem.batch_url) && load_batch(2, &meridiem))
+        face_ready[2] = true;
 }
 
 bool os_font_prepare(const os_appearance_t *appearance)
@@ -585,6 +599,12 @@ bool os_font_prepare(const os_appearance_t *appearance)
     face_ready[0] = clock_ok;
     bool date_ok = ensure_batch(1, &appearance->date);
     face_ready[1] = date_ok;
+    os_appearance_face_t meridiem = appearance->clock;
+    meridiem.size = appearance->meridiem.size;
+    strlcpy(meridiem.batch_url, appearance->meridiem.batch_url,
+            sizeof(meridiem.batch_url));
+    bool meridiem_ok = !meridiem.batch_url[0] || ensure_batch(2, &meridiem);
+    face_ready[2] = meridiem_ok && meridiem.batch_url[0];
     for (size_t i = 0; i < os_appearance_icon_count(); ++i) {
         os_appearance_icon_t icon;
         if (os_appearance_icon_at(i, &icon) &&
@@ -599,7 +619,7 @@ bool os_font_prepare(const os_appearance_t *appearance)
     }
     ESP_LOGI(TAG, "font batches available: clock=%d date=%d cache=%u/%u",
              clock_ok, date_ok, (unsigned)cache_usage(), (unsigned)cache_limit);
-    return clock_ok && date_ok;
+    return clock_ok && date_ok && meridiem_ok;
 }
 
 bool os_font_icon_prepare(const os_appearance_icon_t *icon)
@@ -884,12 +904,12 @@ static bool text_extents(const char *text, os_font_rect_t *bounds)
 bool os_font_measure(unsigned face_id, const os_appearance_face_t *face,
                      const char *text, os_text_layout_t *layout)
 {
-    if (face_id > 1 || !face || !font_mutex) return false;
+    if (face_id > 2 || !face || !font_mutex) return false;
     xSemaphoreTake(font_mutex, portMAX_DELAY);
     os_font_rect_t ink;
     bool ok = load_batch_locked(face_id, face) && text_extents(text, &ink);
     xSemaphoreGive(font_mutex);
-    return ok && os_text_layout(&ink, face->center_x, face->baseline_y, face_id == 0, layout);
+    return ok && os_text_layout(&ink, face->center_x, face->baseline_y, false, layout);
 }
 
 static uint8_t alpha_at(const uint8_t *bitmap, size_t index)
@@ -914,7 +934,7 @@ bool os_font_draw_buffer(unsigned face_id, const os_appearance_face_t *face,
                          const char *text, uint16_t *pixels,
                          const os_font_rect_t *bounds, const os_text_layout_t *layout)
 {
-    if (!face || !pixels || !bounds || face_id > 1 || !font_mutex) return false;
+    if (!face || !pixels || !bounds || face_id > 2 || !font_mutex) return false;
     xSemaphoreTake(font_mutex, portMAX_DELAY);
     if (!load_batch_locked(face_id, face)) {
         xSemaphoreGive(font_mutex);

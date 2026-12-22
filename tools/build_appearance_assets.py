@@ -13,7 +13,8 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 from fontTools.ttLib import TTFont
 
-CLOCK_CHARS = "0123456789:AMP "
+CLOCK_CHARS = "0123456789:"
+MERIDIEM_CHARS = "AMP "
 DATE_CHARS = "0123456789:-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz, "
 NERD_GLYPHS = {
     "nf-md-wifi": 0xF05A9,
@@ -92,6 +93,15 @@ def build(manifest_path: Path, output: Path,
             if missing:
                 raise ValueError(f"clock font lacks required glyphs: {', '.join(map(repr, map(chr, missing)))}")
         (output / f"font-{name}.bmf").write_bytes(make_batch(source, spec["size"], glyphs))
+    clock_spec = manifest["clock"]
+    source = resolve_font(manifest_path, clock_spec["source"])
+    meridiem_spec = clock_spec.get("meridiem", {})
+    meridiem_size = int(meridiem_spec.get("size", max(1, int(clock_spec["size"]) // 4)))
+    if not set(map(ord, MERIDIEM_CHARS)) <= coverage(source):
+        raise ValueError("clock font lacks the AM/PM glyphs required for meridiem")
+    meridiem_batch = make_batch(source, meridiem_size, MERIDIEM_CHARS)
+    meridiem_filename = f"font-meridiem-{hashlib.sha256(meridiem_batch).hexdigest()}.bmf"
+    (output / meridiem_filename).write_bytes(meridiem_batch)
 
     icons = manifest.get("icons", {})
     requested = {**{name: {"codepoint": cp, "size": 20, "persistent": name in
@@ -126,6 +136,13 @@ def build(manifest_path: Path, output: Path,
     for name in ("clock", "date"):
         published[name] = {key: value for key, value in manifest[name].items() if key != "source"}
         published[name]["batch_url"] = f"font-{name}.bmf"
+    source_meridiem = manifest["clock"].get("meridiem", {})
+    published["clock"]["meridiem"] = {
+        "size": meridiem_size,
+        "color": source_meridiem.get("color", manifest["clock"].get("color", "clock")),
+        "spacing": int(source_meridiem.get("spacing", 4)),
+        "batch_url": meridiem_filename,
+    }
     published["icons"] = {
         name: {
             "codepoint": int(item["codepoint"]),

@@ -279,6 +279,31 @@ static bool parse_face(const char *begin, const char *end, os_appearance_face_t 
     return true;
 }
 
+static bool parse_meridiem(const char *clock, const char *clock_end,
+                           const os_appearance_face_t *face,
+                           os_appearance_meridiem_t *meridiem)
+{
+    meridiem->size = face->size / 4;
+    if (!meridiem->size) meridiem->size = 1;
+    meridiem->spacing = 4;
+    meridiem->color = face->color;
+    strlcpy(meridiem->color_key, face->color_key, sizeof(meridiem->color_key));
+    const char *end = NULL;
+    const char *obj = object_for(clock, "meridiem", &end);
+    if (!obj) return true;
+    uint32_t value;
+    if (!json_uint(obj, end, "size", 1, 64, &value)) return false;
+    meridiem->size = (uint8_t)value;
+    if (!json_uint(obj, end, "spacing", 0, 32, &value)) return false;
+    meridiem->spacing = (uint8_t)value;
+    if (!parse_color_spec(obj, end, "color", &meridiem->color,
+                          meridiem->color_key, sizeof(meridiem->color_key)) ||
+        !json_string(obj, end, "batch_url", meridiem->batch_url,
+                     sizeof(meridiem->batch_url), false) ||
+        strncmp(meridiem->batch_url, "https://", 8)) return false;
+    return true;
+}
+
 static bool parse_manifest(const char *json, os_appearance_t *out,
                            const char **failure)
 {
@@ -306,6 +331,8 @@ static bool parse_manifest(const char *json, os_appearance_t *out,
         return false;
     *failure = "clock face fields are invalid";
     if (!parse_face(clock, clock_end, &out->clock)) return false;
+    *failure = "clock meridiem size, colour, spacing, or batch URL is invalid";
+    if (!parse_meridiem(clock, clock_end, &out->clock, &out->meridiem)) return false;
     *failure = "date face fields are invalid";
     if (!parse_face(date, date_end, &out->date)) return false;
     *failure = "status_bar wifi/companion schema is invalid";
@@ -548,6 +575,10 @@ static bool download_manifest(const char *url)
     }
     if (!load_palette(&parsed))
         ESP_LOGW(TAG, "palette unavailable; retaining safe built-in contrast colours");
+    else if (!strcmp(parsed.meridiem.color_key, "clock"))
+        parsed.meridiem.color = parsed.clock.color;
+    else if (!strcmp(parsed.meridiem.color_key, "date"))
+        parsed.meridiem.color = parsed.date.color;
     if (rename(MANIFEST_TEMP, MANIFEST_PATH) != 0) {
         unlink(MANIFEST_TEMP);
         return false;
