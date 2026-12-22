@@ -140,7 +140,7 @@ def build(manifest_path: Path, output: Path,
     published["clock"]["meridiem"] = {
         "size": meridiem_size,
         "color": source_meridiem.get("color", manifest["clock"].get("color", "clock")),
-        "spacing": int(source_meridiem.get("spacing", 4)),
+        "spacing": int(source_meridiem.get("spacing", 8)),
         "batch_url": meridiem_filename,
     }
     published["icons"] = {

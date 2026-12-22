@@ -20,6 +20,7 @@
 #include "os_appearance.h"
 #include "os_display.h"
 #include "os_font.h"
+#include "os_clock_group.h"
 #include "os_network.h"
 #include "os_wallpaper.h"
 #include "os_time.h"
@@ -212,17 +213,28 @@ static void draw_recovery_buffer(const char *text, const os_appearance_face_t *f
     }
 }
 
+static bool measure_text_region(const char *text, unsigned face_id,
+                                const os_appearance_face_t *face,
+                                os_text_layout_t *layout, bool *antialiased)
+{
+    *antialiased = os_font_measure(face_id, face, text, layout);
+    int pixel = face->size >= 48 ? 5 : 2;
+    if (!*antialiased) {
+        os_font_rect_t ink = {0, -7 * pixel, ((int)strlen(text) * 6 - 1) * pixel, 7 * pixel};
+        if (!os_text_layout(&ink, face->center_x, face->baseline_y, false, layout))
+            return false;
+    }
+    return true;
+}
+
 static bool render_text_region(const char *text, unsigned face_id,
                                const os_appearance_face_t *face)
 {
     os_text_layout_t layout;
-    bool antialiased = os_font_measure(face_id, face, text, &layout);
+    bool antialiased;
+    if (!measure_text_region(text, face_id, face, &layout, &antialiased))
+        return false;
     int pixel = face->size >= 48 ? 5 : 2;
-    if (!antialiased) {
-        os_font_rect_t ink = {0, -7 * pixel, ((int)strlen(text) * 6 - 1) * pixel, 7 * pixel};
-        if (!os_text_layout(&ink, face->center_x, face->baseline_y, false, &layout))
-            return false;
-    }
     os_font_rect_t target = layout.rect;
     // Include a one-pixel fringe so faint antialias coverage is restored too.
     --target.x; --target.y; target.w += 2; target.h += 2;
@@ -293,44 +305,43 @@ static bool render_clock_group(const char *clock, int hour, bool valid,
     }
 
     os_appearance_face_t main_face = appearance->clock;
-    main_face.center_x = 120;
     os_text_layout_t main_layout;
-    bool main_measured = os_font_measure(0, &main_face, clock, &main_layout);
-    int main_width = main_measured ? main_layout.rect.w :
-                     ((int)strlen(clock) * 6 - 1) * (main_face.size >= 48 ? 5 : 2);
+    bool main_antialiased;
 
     os_appearance_face_t small_face = appearance->clock;
     small_face.size = appearance->meridiem.size;
     small_face.color = appearance->meridiem.color;
-    small_face.center_x = 120;
     strlcpy(small_face.batch_url, appearance->meridiem.batch_url,
             sizeof(small_face.batch_url));
-    int small_width = 0;
     if (meridiem_text[0]) {
+        main_face.center_x = 0;
+        small_face.center_x = 0;
         os_text_layout_t small_layout;
-        if (os_font_meridiem_ready() &&
-            os_font_measure(2, &small_face, meridiem_text, &small_layout))
-            small_width = small_layout.rect.w;
-        else
-            small_width = ((int)strlen(meridiem_text) * 6 - 1) * 2;
+        bool small_antialiased;
+        if (!measure_text_region(clock, 0, &main_face, &main_layout,
+                                 &main_antialiased) ||
+            !measure_text_region(meridiem_text, 2, &small_face, &small_layout,
+                                 &small_antialiased))
+            return false;
+        int main_center, small_center;
+        int spacing = os_clock_group_layout(
+            appearance->clock.center_x, appearance->meridiem.spacing,
+            (os_clock_ink_t){main_layout.rect.x, main_layout.rect.w},
+            (os_clock_ink_t){small_layout.rect.x, small_layout.rect.w},
+            &main_center, &small_center);
+        if (spacing < 8 || main_center < 0 || main_center >= OS_LCD_W ||
+            small_center < 0 || small_center >= OS_LCD_W)
+            return false;
+        main_face.center_x = (uint8_t)main_center;
+        small_face.center_x = (uint8_t)small_center;
+    } else {
+        main_face.center_x = appearance->clock.center_x;
     }
-    int spacing = meridiem_text[0] ? appearance->meridiem.spacing : 0;
-    int total = main_width + spacing + small_width;
-    int group_center = appearance->clock.center_x;
-    int left = group_center - total / 2;
-    int main_center = left + main_width / 2;
-    if (main_center < 0) main_center = 0;
-    if (main_center >= OS_LCD_W) main_center = OS_LCD_W - 1;
-    main_face.center_x = (uint8_t)main_center;
     bool ok = render_text_region(clock, 0, &main_face);
     if (!meridiem_text[0]) {
         clear_previous_text(2);
         return ok;
     }
-    int small_center = left + main_width + spacing + small_width / 2;
-    if (small_center < 0) small_center = 0;
-    if (small_center >= OS_LCD_W) small_center = OS_LCD_W - 1;
-    small_face.center_x = (uint8_t)small_center;
     bool small_ok = render_text_region(meridiem_text, 2, &small_face);
     return ok && small_ok;
 }
@@ -920,15 +931,15 @@ static void app_worker_task(void *arg)
             clock_sweep_requested = false;
             os_appearance_get(&appearance);
             int rendered = 0;
-            for (unsigned format = 0; format < 2; ++format) {
-                for (int hour = 0; hour < 24; ++hour) {
+            for (int hour = 0; hour < 24; ++hour) {
+                for (int minute = 0; minute < 60; ++minute) {
                     char clock[9];
-                    os_clock_format(clock, hour, 0, format != 0);
+                    os_clock_format(clock, hour, minute, false);
                     if (render_clock_group(clock, hour, true, &appearance)) ++rendered;
                     vTaskDelay(1);
                 }
             }
-            printf("Clock sweep: %d/48 rendered\n", rendered);
+            printf("Clock sweep: %d/1440 12-hour minute combinations rendered\n", rendered);
             previous_clock[0] = 0;
         }
 #endif

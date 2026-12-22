@@ -285,7 +285,7 @@ static bool parse_meridiem(const char *clock, const char *clock_end,
 {
     meridiem->size = face->size / 4;
     if (!meridiem->size) meridiem->size = 1;
-    meridiem->spacing = 4;
+    meridiem->spacing = 8;
     meridiem->color = face->color;
     strlcpy(meridiem->color_key, face->color_key, sizeof(meridiem->color_key));
     const char *end = NULL;
