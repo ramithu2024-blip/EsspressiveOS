@@ -796,6 +796,13 @@ static JRESULT mcu_load (
                 jd->dcv[cmp] = (int16_t)d;          /* Save current DC value for next block */
             }
             dqf = jd->qttbl[jd->qtid[cmp]];         /* De-quantizer table ID for this component */
+            if (jd->dc_only) {
+                /* At 1/8 size, mcu_output uses only the mean of each block. */
+                int value = (int)((int64_t)d * dqf[0] / 65536) + 128;
+                bp[0] = value < 0 ? 0 : value > 255 ? 255 : value;
+                bp += 64;
+                continue;
+            }
             tmp[0] = d * dqf[0] >> 8;               /* De-quantize, apply scale factor of Arai algorithm and descale 8 bits */
 
             /* Extract following 63 AC elements from input stream */
@@ -1067,14 +1074,9 @@ JRESULT jd_prepare (
         return JDR_MEM1;
     }
 
-    ofs = marker = 0;       /* Find SOI marker */
-    do {
-        if (jd->infunc(jd, seg, 1) != 1) {
-            return JDR_INP;    /* Err: SOI was not detected */
-        }
-        ofs++;
-        marker = marker << 8 | seg[0];
-    } while (marker != 0xFFD8);
+    if (jd->infunc(jd, seg, 2) != 2) return JDR_INP;
+    if (LDB_WORD(seg) != 0xFFD8) return JDR_FMT3; /* Not a JPEG stream */
+    ofs = 2;
 
     for (;;) {              /* Parse JPEG segments */
         /* Get a JPEG marker */
@@ -1091,6 +1093,9 @@ JRESULT jd_prepare (
 
         switch (marker & 0xFF) {
         case 0xC0:  /* SOF0 (baseline JPEG) */
+        case 0xC2:  /* SOF2 (progressive JPEG) */
+            if (jd->ncomp || len < 6) return JDR_FMT1;
+            jd->dc_only = marker == 0xFFC2;
             if (len > JD_SZBUF) {
                 return JDR_MEM2;
             }
@@ -1104,9 +1109,11 @@ JRESULT jd_prepare (
             if (jd->ncomp != 3 && jd->ncomp != 1) {
                 return JDR_FMT3;    /* Err: Supports only Grayscale and Y/Cb/Cr */
             }
+            if (len != 6u + 3u * jd->ncomp || seg[0] != 8) return JDR_FMT1;
 
             /* Check each image component */
             for (i = 0; i < jd->ncomp; i++) {
+                if (jd->dc_only && seg[6 + 3 * i] != i + 1) return JDR_PROGRESSIVE;
                 b = seg[7 + 3 * i];                         /* Get sampling factor */
                 if (i == 0) {   /* Y component */
                     if (b != 0x11 && b != 0x22 && b != 0x21) {  /* Check sampling factor */
@@ -1175,18 +1182,24 @@ JRESULT jd_prepare (
             if (!jd->width || !jd->height) {
                 return JDR_FMT1;    /* Err: Invalid image size */
             }
-            if (seg[0] != jd->ncomp) {
+            if (len != 4u + 2u * jd->ncomp || seg[0] != jd->ncomp) {
+                if (jd->dc_only) return JDR_PROGRESSIVE;
                 return JDR_FMT3;    /* Err: Wrong color components */
             }
+            if (jd->dc_only && (seg[len - 3] || seg[len - 2] || seg[len - 1]))
+                return JDR_PROGRESSIVE; /* Require final DC values for all components in this scan. */
 
             /* Check if all tables corresponding to each components have been loaded */
             for (i = 0; i < jd->ncomp; i++) {
                 b = seg[2 + 2 * i]; /* Get huffman table ID */
-                if (b != 0x00 && b != 0x11) {
+                n = i ? 1 : 0;                          /* Component class */
+                if (jd->dc_only) {
+                    if (seg[1 + 2 * i] != i + 1 || b != (n << 4))
+                        return JDR_PROGRESSIVE;
+                } else if (b != 0x00 && b != 0x11) {
                     return JDR_FMT3;    /* Err: Different table number for DC/AC element */
                 }
-                n = i ? 1 : 0;                          /* Component class */
-                if (!jd->huffbits[n][0] || !jd->huffbits[n][1]) {   /* Check huffman table for this component */
+                if (!jd->huffbits[n][0] || (!jd->dc_only && !jd->huffbits[n][1])) {
                     return JDR_FMT1;                    /* Err: Nnot loaded */
                 }
                 if (!jd->qttbl[jd->qtid[i]]) {          /* Check dequantizer table for this component */
@@ -1221,7 +1234,6 @@ JRESULT jd_prepare (
             return JDR_OK;      /* Initialization succeeded. Ready to decompress the JPEG image. */
 
         case 0xC1:  /* SOF1 */
-        case 0xC2:  /* SOF2 */
         case 0xC3:  /* SOF3 */
         case 0xC5:  /* SOF5 */
         case 0xC6:  /* SOF6 */
@@ -1233,7 +1245,7 @@ JRESULT jd_prepare (
         case 0xCE:  /* SOF14 */
         case 0xCF:  /* SOF15 */
         case 0xD9:  /* EOI */
-            return JDR_FMT3;    /* Unsuppoted JPEG standard (may be progressive JPEG) */
+            return JDR_FMT3;    /* Unsupported JPEG standard */
 
         default:    /* Unknown segment (comment, exif or etc..) */
             /* Skip segment data (null pointer specifies to remove data from the stream) */
@@ -1265,6 +1277,7 @@ JRESULT jd_decomp (
     if (scale > (JD_USE_SCALE ? 3 : 0)) {
         return JDR_PAR;
     }
+    if (jd->dc_only && scale != 3) return JDR_PROGRESSIVE;
     jd->scale = scale;
 
     mx = jd->msx * 8; my = jd->msy * 8;         /* Size of the MCU (pixel) */

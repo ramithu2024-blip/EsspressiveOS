@@ -1,7 +1,10 @@
 #pragma once
 #include <stdint.h>
 #include "os_config.h"
-void os_wallpaper_start(const os_config_t *cfg);
+void os_wallpaper_start(void);
+bool os_wallpaper_set_session(const char *url, bool allow_http);
+void os_wallpaper_disable_session_http(void);
+bool os_wallpaper_session_active(void);
 void os_wallpaper_refresh_appearance(const os_config_t *cfg);
 bool os_wallpaper_ready(void);
 uint32_t os_wallpaper_generation(void);

@@ -13,5 +13,6 @@ assets_branch=main
 # Optional per-install override; normally the manifest resolves automatically
 # as https://raw.githubusercontent.com/<assets_repository>/<assets_branch>/appearance.json.
 # appearance_manifest_url=https://raw.githubusercontent.com/OWNER/REPOSITORY/main/appearance.json
-# Optional; wallpaper is otherwise selected by appearance.json.
-# wallpaper_url=https://example.com/wallpaper.jpg
+# The appearance manifest selects the permanent wallpaper.
+# Set to true only to allow unauthenticated HTTP session previews.
+# allow_insecure_wallpapers=false

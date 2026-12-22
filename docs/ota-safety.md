@@ -3,14 +3,15 @@
 The staged 4 MiB layout keeps NVS at `0x9000` (24 KiB) and OTA metadata at
 `0xf000` (8 KiB), and uses `ota_0` at `0x20000` (1.25 MiB), `ota_1` at
 `0x150000` (1.25 MiB), and LittleFS at `0x280000` (1.5 MiB). The current image
-is 1,082,298 bytes, leaving 228,422 bytes in each app slot.
+is 1,121,608 bytes, leaving 123,576 bytes in each app slot.
 
 The LittleFS partition is mounted at `/littlefs` without formatting when
-mount fails. Application files include user wallpaper data (`wallpaper.jpg`,
-`wallpaper.rgb565`, `wallpaper.url`), system wallpaper cache
-(`system-wallpaper.rgb565be`), appearance manifest and clock/date font caches,
-plus optional configuration import. Normal firmware updates must not erase or
-reformat NVS or LittleFS.
+mount fails. Application files include the permanent wallpaper cache (`pack-wallpaper`),
+the first-install `factory-wallpaper.rgb565be` deleted after pack activation,
+appearance manifest and clock/date font caches, plus optional configuration
+import. Session previews use temporary scratch files without URL metadata that
+are removed at boot. Normal firmware updates must not erase or reformat NVS or
+LittleFS.
 
 ## Migration and OTA status
 
@@ -19,8 +20,9 @@ source only; no device was accessed or flashed. A device must not boot this
 layout until the old filesystem has been backed up, validated and repacked at
 the new location. Preserve the original full-flash dump and verify the NVS
 dump independently. NVS must be copied byte-for-byte, never initialized or
-erased. The user's wallpaper URL/preferences remain in NVS. Derived wallpaper
-and font caches may be omitted and refetched. Font cache is capped at 1 MiB,
+erased. The manifest URL/preferences remain in NVS; the manifest selects the
+permanent wallpaper. Derived wallpaper and font caches may be omitted and
+refetched. Font cache is capped at 1 MiB,
 leaving at least 512 KiB of nominal LittleFS for wallpaper/metadata (before
 filesystem overhead).
 

@@ -50,8 +50,8 @@ typedef struct {
     os_appearance_icon_style_t status_companion;
 } os_appearance_t;
 
-void os_appearance_init(os_config_t *config);
-bool os_appearance_refresh(os_config_t *config);
+void os_appearance_init(const os_config_t *config);
+bool os_appearance_refresh(const os_config_t *config);
 void os_appearance_get(os_appearance_t *appearance);
 size_t os_appearance_icon_count(void);
 bool os_appearance_icon_at(size_t index, os_appearance_icon_t *icon);

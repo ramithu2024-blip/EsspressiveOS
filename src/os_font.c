@@ -848,8 +848,9 @@ static bool decode_next(const unsigned char **cursor, uint32_t *codepoint)
     return true;
 }
 
-static bool text_extents(const os_appearance_face_t *face, const char *text,
-                         os_font_rect_t *bounds)
+static uint8_t alpha_at(const uint8_t *bitmap, size_t index);
+
+static bool text_extents(const char *text, os_font_rect_t *bounds)
 {
     if (!text || !*text || !bounds) return false;
     int advance = 0;
@@ -863,28 +864,32 @@ static bool text_extents(const os_appearance_face_t *face, const char *text,
         size_t base = record_field_base(font_blob[4]);
         int gx = advance + (int8_t)r[base + 2];
         int gy = (int8_t)r[base + 3];
-        int gr = gx + r[base], gb = gy + r[base + 1];
-        if (gx < left) left = gx;
-        if (gr > right) right = gr;
-        if (gy < top) top = gy;
-        if (gb > bottom) bottom = gb;
+        const uint8_t *bitmap = font_blob + record_offset(r, font_blob[4]);
+        for (int y = 0; y < r[base + 1]; ++y) {
+            for (int x = 0; x < r[base]; ++x) {
+                if (!alpha_at(bitmap, (size_t)y * r[base] + x)) continue;
+                if (gx + x < left) left = gx + x;
+                if (gx + x + 1 > right) right = gx + x + 1;
+                if (gy + y < top) top = gy + y;
+                if (gy + y + 1 > bottom) bottom = gy + y + 1;
+            }
+        }
         advance += r[base + 4];
     }
-    bounds->x = face->center_x - advance / 2 + left;
-    bounds->y = face->baseline_y + top;
-    bounds->w = right - left;
-    bounds->h = bottom - top;
-    return bounds->w > 0 && bounds->h > 0;
+    if (right <= left || bottom <= top) return false;
+    *bounds = (os_font_rect_t){left, top, right - left, bottom - top};
+    return true;
 }
 
 bool os_font_measure(unsigned face_id, const os_appearance_face_t *face,
-                     const char *text, os_font_rect_t *bounds)
+                     const char *text, os_text_layout_t *layout)
 {
     if (face_id > 1 || !face || !font_mutex) return false;
     xSemaphoreTake(font_mutex, portMAX_DELAY);
-    bool ok = load_batch_locked(face_id, face) && text_extents(face, text, bounds);
+    os_font_rect_t ink;
+    bool ok = load_batch_locked(face_id, face) && text_extents(text, &ink);
     xSemaphoreGive(font_mutex);
-    return ok;
+    return ok && os_text_layout(&ink, face->center_x, face->baseline_y, face_id == 0, layout);
 }
 
 static uint8_t alpha_at(const uint8_t *bitmap, size_t index)
@@ -907,7 +912,7 @@ static uint16_t blend_rgb565(uint16_t background, uint16_t foreground, uint8_t a
 
 bool os_font_draw_buffer(unsigned face_id, const os_appearance_face_t *face,
                          const char *text, uint16_t *pixels,
-                         const os_font_rect_t *bounds)
+                         const os_font_rect_t *bounds, const os_text_layout_t *layout)
 {
     if (!face || !pixels || !bounds || face_id > 1 || !font_mutex) return false;
     xSemaphoreTake(font_mutex, portMAX_DELAY);
@@ -915,12 +920,7 @@ bool os_font_draw_buffer(unsigned face_id, const os_appearance_face_t *face,
         xSemaphoreGive(font_mutex);
         return false;
     }
-    os_font_rect_t measured;
-    if (!text_extents(face, text, &measured)) {
-        xSemaphoreGive(font_mutex);
-        return false;
-    }
-    int total_advance = 0;
+    int pen = 0;
     const unsigned char *p = (const unsigned char *)text;
     while (*p) {
         uint32_t cp;
@@ -933,30 +933,31 @@ bool os_font_draw_buffer(unsigned face_id, const os_appearance_face_t *face,
             xSemaphoreGive(font_mutex);
             return false;
         }
-        total_advance += r[record_field_base(font_blob[4]) + 4];
-    }
-    int pen_x = face->center_x - total_advance / 2;
-    p = (const unsigned char *)text;
-    while (*p) {
-        uint32_t cp;
-        (void)decode_next(&p, &cp);
-        const uint8_t *r = find_codepoint(cp);
         size_t base = record_field_base(font_blob[4]);
-        int gx = pen_x + (int8_t)r[base + 2];
+        int gx = pen + (int8_t)r[base + 2];
         int gy = face->baseline_y + (int8_t)r[base + 3];
-        size_t bitmap_offset = record_offset(r, font_blob[4]);
-        const uint8_t *bitmap = font_blob + bitmap_offset;
-        for (unsigned y = 0; y < r[base + 1]; ++y) {
-            for (unsigned x = 0; x < r[base]; ++x) {
-                uint8_t alpha = alpha_at(bitmap, (size_t)y * r[base] + x);
-                int px = gx + x, py = gy + y;
-                if (!alpha || px < bounds->x || px >= bounds->x + bounds->w ||
-                    py < bounds->y || py >= bounds->y + bounds->h) continue;
-                size_t index = (size_t)(py - bounds->y) * bounds->w + px - bounds->x;
-                pixels[index] = blend_rgb565(pixels[index], face->color, alpha);
+        gy -= face->baseline_y;
+        int left = layout->origin_x + os_text_scale(gx, layout->scale);
+        int top = layout->origin_y + os_text_scale(gy, layout->scale);
+        int right = layout->origin_x + os_text_scale(gx + r[base], layout->scale);
+        int bottom = layout->origin_y + os_text_scale(gy + r[base + 1], layout->scale);
+        const uint8_t *bitmap = font_blob + record_offset(r, font_blob[4]);
+        int x0 = left > bounds->x ? left : bounds->x;
+        int y0 = top > bounds->y ? top : bounds->y;
+        int x1 = right < bounds->x + bounds->w ? right : bounds->x + bounds->w;
+        int y1 = bottom < bounds->y + bounds->h ? bottom : bounds->y + bounds->h;
+        if (x1 > x0 && y1 > y0) {
+            for (int y = y0; y < y1; ++y) {
+                int sy = (y - top) * r[base + 1] / (bottom - top);
+                for (int x = x0; x < x1; ++x) {
+                    int sx = (x - left) * r[base] / (right - left);
+                    uint8_t alpha = alpha_at(bitmap, (size_t)sy * r[base] + sx);
+                    size_t index = (size_t)(y - bounds->y) * bounds->w + x - bounds->x;
+                    if (alpha) pixels[index] = blend_rgb565(pixels[index], face->color, alpha);
+                }
             }
         }
-        pen_x += r[base + 4];
+        pen += r[base + 4];
     }
     xSemaphoreGive(font_mutex);
     return true;

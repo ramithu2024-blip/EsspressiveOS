@@ -11,7 +11,7 @@ DEST = ROOT / "data" / "essos.conf"
 LIMITS = {
     "wifi_ssid": 32,
     "wifi_password": 64,
-    "wallpaper_url": 255,
+    "allow_insecure_wallpapers": 5,
     "appearance_manifest_url": 255,
     "assets_repository": 95,
     "assets_branch": 63,
@@ -56,6 +56,8 @@ def main() -> int:
                 raise ValueError(f"{SOURCE}:{number}: expected one of {', '.join(sorted(METHODS))}")
         elif len(value.encode("utf-8")) > LIMITS[key]:
             raise ValueError(f"{SOURCE}:{number}: {key} exceeds {LIMITS[key]} UTF-8 bytes")
+        elif key == "allow_insecure_wallpapers" and value not in {"true", "false"}:
+            raise ValueError(f"{SOURCE}:{number}: {key} must be true or false")
         elif key == "assets_repository" and (
             value.count("/") != 1 or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._/" for ch in value)
         ):

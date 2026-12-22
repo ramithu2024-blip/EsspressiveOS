@@ -16,14 +16,17 @@
 #define PASSWORD_HASH_BYTES 32
 #define PASSWORD_ITERATIONS 12000
 
-static bool valid_https_url(const char *url)
+bool os_config_wallpaper_url_allowed(const char *url, bool allow_http)
 {
-    if (!url || strncmp(url, "https://", 8) || !url[8]) return false;
-    const char *end = strpbrk(url + 8, "/?#");
-    size_t host_len = end ? (size_t)(end - (url + 8)) : strlen(url + 8);
-    if (!host_len || memchr(url + 8, '@', host_len)) return false;
+    if (!url) return false;
+    const char *host;
+    if (!strncasecmp(url, "https://", 8)) host = url + 8;
+    else if (allow_http && !strncasecmp(url, "http://", 7)) host = url + 7;
+    else return false;
+    size_t host_len = strcspn(host, "/?#");
+    if (!host_len || memchr(host, '@', host_len)) return false;
     for (const unsigned char *p = (const unsigned char *)url; *p; ++p)
-        if (*p <= 0x20 || *p == 0x7f) return false;
+        if (*p <= 0x20 || *p == 0x7f || *p == '\\') return false;
     return true;
 }
 
@@ -131,14 +134,13 @@ bool os_config_valid(const os_config_t *cfg)
 {
     if (!cfg || strlen(cfg->ssid) >= sizeof(cfg->ssid) ||
         strlen(cfg->password) >= sizeof(cfg->password) ||
-        strlen(cfg->wallpaper_url) >= sizeof(cfg->wallpaper_url) ||
         strlen(cfg->appearance_manifest_url) >= sizeof(cfg->appearance_manifest_url) ||
         strlen(cfg->timezone) >= sizeof(cfg->timezone) ||
         !valid_date_format(cfg->date_format) ||
         !os_timezone_find(cfg->timezone) ||
-        (cfg->wallpaper_url[0] && !valid_https_url(cfg->wallpaper_url)) ||
         (cfg->appearance_manifest_url[0] &&
-         !valid_https_url(cfg->appearance_manifest_url))) return false;
+         (strncmp(cfg->appearance_manifest_url, "https://", 8) ||
+          !os_config_wallpaper_url_allowed(cfg->appearance_manifest_url, false)))) return false;
     os_config_t copy = *cfg;
     return os_config_resolve_assets(&copy);
 }
@@ -181,7 +183,6 @@ esp_err_t os_config_load(os_config_t *cfg)
 {
     if (!cfg) return ESP_ERR_INVALID_ARG;
     memset(cfg, 0, sizeof(*cfg));
-    strlcpy(cfg->wallpaper_url, OS_DEFAULT_WALLPAPER_URL, sizeof(cfg->wallpaper_url));
     strlcpy(cfg->appearance_manifest_url, OS_DEFAULT_MANIFEST_URL,
             sizeof(cfg->appearance_manifest_url));
     strlcpy(cfg->assets_repository, DEFAULT_ASSETS_REPOSITORY,
@@ -199,8 +200,11 @@ esp_err_t os_config_load(os_config_t *cfg)
     (void)nvs_get_str(nvs, "ssid", cfg->ssid, &n);
     n = sizeof(cfg->password);
     (void)nvs_get_str(nvs, "password", cfg->password, &n);
-    n = sizeof(cfg->wallpaper_url);
-    (void)nvs_get_str(nvs, "wallpaper", cfg->wallpaper_url, &n);
+    size_t legacy_wallpaper_size = 0;
+    bool legacy_wallpaper = nvs_get_str(nvs, "wallpaper", NULL, &legacy_wallpaper_size) == ESP_OK;
+    uint8_t allow_http = 0;
+    if (nvs_get_u8(nvs, "wallpaper_http", &allow_http) == ESP_OK)
+        cfg->allow_insecure_wallpapers = allow_http == 1;
     n = sizeof(cfg->appearance_manifest_url);
     (void)nvs_get_str(nvs, "manifest", cfg->appearance_manifest_url, &n);
     n = sizeof(cfg->assets_repository);
@@ -222,10 +226,10 @@ esp_err_t os_config_load(os_config_t *cfg)
     if (nvs_get_u8(nvs, "install", &method) == ESP_OK && method <= OS_INSTALL_SERIAL)
         cfg->install_method = (os_install_method_t)method;
     nvs_close(nvs);
-    // Keep existing installations on the new preconverted system asset while
-    // preserving all genuinely custom wallpaper URLs.
-    if (!strcmp(cfg->wallpaper_url, OS_LEGACY_WALLPAPER_URL))
-        strlcpy(cfg->wallpaper_url, OS_DEFAULT_WALLPAPER_URL, sizeof(cfg->wallpaper_url));
+    if (legacy_wallpaper && nvs_open(CONFIG_NAMESPACE, NVS_READWRITE, &nvs) == ESP_OK) {
+        if (nvs_erase_key(nvs, "wallpaper") == ESP_OK) (void)nvs_commit(nvs);
+        nvs_close(nvs);
+    }
     if (!os_config_resolve_assets(cfg)) return ESP_ERR_INVALID_SIZE;
     return ESP_OK;
 }
@@ -240,7 +244,7 @@ esp_err_t os_config_save(const os_config_t *cfg)
     if (err != ESP_OK) return err;
     err = nvs_set_str(nvs, "ssid", next.ssid);
     if (err == ESP_OK) err = nvs_set_str(nvs, "password", next.password);
-    if (err == ESP_OK) err = nvs_set_str(nvs, "wallpaper", next.wallpaper_url);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, "wallpaper_http", next.allow_insecure_wallpapers);
     if (err == ESP_OK) err = nvs_set_str(nvs, "manifest", next.appearance_manifest_url);
     if (err == ESP_OK) err = nvs_set_str(nvs, "assets_repo", next.assets_repository);
     if (err == ESP_OK) err = nvs_set_str(nvs, "assets_branch", next.assets_branch);
@@ -289,8 +293,13 @@ esp_err_t os_config_import_file(os_config_t *cfg)
             strlcpy(next.ssid, eq, sizeof(next.ssid));
         else if (!strcmp(line, "wifi_password") && strcmp(eq, "YOUR_WIFI_PASSWORD"))
             strlcpy(next.password, eq, sizeof(next.password));
-        else if (!strcmp(line, "wallpaper_url") && !strncmp(eq, "https://", 8))
-            strlcpy(next.wallpaper_url, eq, sizeof(next.wallpaper_url));
+        else if (!strcmp(line, "allow_insecure_wallpapers")) {
+            if (strcmp(eq, "true") && strcmp(eq, "false")) {
+                fclose(f);
+                return ESP_ERR_INVALID_ARG;
+            }
+            next.allow_insecure_wallpapers = !strcmp(eq, "true");
+        }
         else if (!strcmp(line, "appearance_manifest_url") && !strncmp(eq, "https://", 8)) {
             strlcpy(next.appearance_manifest_url, eq, sizeof(next.appearance_manifest_url));
             manifest_override = true;

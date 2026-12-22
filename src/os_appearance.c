@@ -29,6 +29,31 @@ static size_t pending_icon_count;
 static SemaphoreHandle_t icon_mutex;
 static char current_manifest_url[OS_MANIFEST_URL_MAX];
 
+static bool redirect_status(int status)
+{
+    return status == 301 || status == 302 || status == 303 ||
+           status == 307 || status == 308;
+}
+
+static esp_err_t open_appearance_response(esp_http_client_handle_t client,
+                                          int64_t *length, int *status)
+{
+    for (unsigned redirects = 0; redirects <= 5; ++redirects) {
+        esp_err_t err = esp_http_client_open(client, 0);
+        if (err != ESP_OK) return err;
+        *length = esp_http_client_fetch_headers(client);
+        if (*length < 0) return ESP_FAIL;
+        *status = esp_http_client_get_status_code(client);
+        if (!redirect_status(*status)) return ESP_OK;
+        if (redirects == 5) return ESP_ERR_HTTP_MAX_REDIRECT;
+        ESP_LOGI(TAG, "following HTTPS appearance redirect (%d)", *status);
+        esp_http_client_close(client);
+        err = esp_http_client_set_redirection(client);
+        if (err != ESP_OK) return err;
+    }
+    return ESP_ERR_HTTP_MAX_REDIRECT;
+}
+
 static const char *skip_space(const char *p)
 {
     while (*p && isspace((unsigned char)*p)) ++p;
@@ -254,28 +279,39 @@ static bool parse_face(const char *begin, const char *end, os_appearance_face_t 
     return true;
 }
 
-static bool parse_manifest(const char *json, os_appearance_t *out)
+static bool parse_manifest(const char *json, os_appearance_t *out,
+                           const char **failure)
 {
     const char *root_end = json + strlen(json);
     uint32_t version, cache_limit;
     const char *clock_end, *date_end, *clock = object_for(json, "clock", &clock_end);
     const char *date = object_for(json, "date", &date_end);
     memset(out, 0, sizeof(*out));
-    current_icon_count = 0;
-    if (!clock || !date ||
-        !json_uint(json, root_end, "schema", 1, 1, &version) ||
-        !json_uint(json, root_end, "font_cache_limit_bytes",
-                   MANIFEST_MIN_CACHE, MANIFEST_MAX_CACHE, &cache_limit) ||
-        !json_string(json, root_end, "wallpaper_url", out->wallpaper_url,
+    *failure = "root must contain clock and date objects";
+    if (!clock || !date) return false;
+    *failure = "schema must be integer 1";
+    if (!json_uint(json, root_end, "schema", 1, 1, &version)) return false;
+    *failure = "font_cache_limit_bytes outside 49152..1048576";
+    if (!json_uint(json, root_end, "font_cache_limit_bytes",
+                   MANIFEST_MIN_CACHE, MANIFEST_MAX_CACHE, &cache_limit)) return false;
+    *failure = "wallpaper_url is malformed, oversized, or not HTTPS";
+    if (!json_string(json, root_end, "wallpaper_url", out->wallpaper_url,
                      sizeof(out->wallpaper_url), true) ||
-        !json_string(json, root_end, "palette_url", out->palette_url,
+        (out->wallpaper_url[0] && strncmp(out->wallpaper_url, "https://", 8)))
+        return false;
+    *failure = "palette_url is malformed, oversized, or not HTTPS";
+    if (!json_string(json, root_end, "palette_url", out->palette_url,
                      sizeof(out->palette_url), true) ||
-        (out->palette_url[0] && strncmp(out->palette_url, "https://", 8)) ||
-        (out->wallpaper_url[0] && strncmp(out->wallpaper_url, "https://", 8)) ||
-        !parse_face(clock, clock_end, &out->clock) ||
-        !parse_face(date, date_end, &out->date) ||
-        !parse_status_bar(json, out) ||
-        !parse_icons(json, root_end)) return false;
+        (out->palette_url[0] && strncmp(out->palette_url, "https://", 8)))
+        return false;
+    *failure = "clock face fields are invalid";
+    if (!parse_face(clock, clock_end, &out->clock)) return false;
+    *failure = "date face fields are invalid";
+    if (!parse_face(date, date_end, &out->date)) return false;
+    *failure = "status_bar wifi/companion schema is invalid";
+    if (!parse_status_bar(json, out)) return false;
+    *failure = "icons schema, URL, codepoint, size, or persistence flag is invalid";
+    if (!parse_icons(json, root_end)) return false;
     if (icon_mutex) {
         xSemaphoreTake(icon_mutex, portMAX_DELAY);
         memcpy(current_icons, pending_icons,
@@ -296,17 +332,19 @@ static bool fetch_json(const char *url, char *text, size_t capacity)
     esp_http_client_config_t cfg = {
         .url = url, .timeout_ms = 12000, .buffer_size = 512,
         .crt_bundle_attach = esp_crt_bundle_attach,
+        .disable_auto_redirect = false,
+        .max_redirection_count = 5,
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) return false;
-    esp_err_t err = esp_http_client_open(client, 0);
+    int64_t length = -1;
+    int status = 0;
+    esp_err_t err = open_appearance_response(client, &length, &status);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "HTTPS asset request failed (%s)", esp_err_to_name(err));
         esp_http_client_cleanup(client);
         return false;
     }
-    int64_t length = esp_http_client_fetch_headers(client);
-    int status = esp_http_client_get_status_code(client);
     if (status < 200 || status >= 300 || length >= (int64_t)capacity) {
         ESP_LOGW(TAG, "HTTPS asset returned HTTP %d", status);
         esp_http_client_close(client);
@@ -329,15 +367,28 @@ static bool fetch_json(const char *url, char *text, size_t capacity)
 static bool load_palette(os_appearance_t *appearance)
 {
     if (!appearance->palette_url[0]) return true;
-    char palette[1536], value_json[128], urls[4][OS_APPEARANCE_URL] = {{0}};
-    if (!fetch_json(appearance->palette_url, palette, sizeof(palette))) return false;
+    static char palette[1536], value_json[128];
+    static char urls[4][OS_APPEARANCE_URL];
+    memset(urls, 0, sizeof(urls));
+    if (!fetch_json(appearance->palette_url, palette, sizeof(palette))) {
+        ESP_LOGW(TAG, "palette download failed: %s", appearance->palette_url);
+        return false;
+    }
     const char *colors_end = NULL;
     const char *colors = object_for(palette, "colors", &colors_end);
-    if (!colors) return false;
-    static const char *const needed[] = {"clock", "date", "wifi"};
+    if (!colors) {
+        ESP_LOGW(TAG, "palette validation failed: missing colors object");
+        return false;
+    }
+    static const char *const needed[] = {"clock", "date", "wifi", "companion"};
     for (size_t i = 0; i < sizeof(needed) / sizeof(needed[0]); ++i) {
         const char *p = value_for(colors, colors_end, needed[i]);
-        if (!p || *p != '"') return false;
+        if (!p && i == 3) continue; /* palette schema 1 originally omitted companion */
+        if (!p || *p != '"') {
+            ESP_LOGW(TAG, "palette validation failed: colors.%s must be a URL",
+                     needed[i]);
+            return false;
+        }
         ++p;
         size_t n = 0;
         while (*p && *p != '"' && n + 1 < sizeof(urls[i])) {
@@ -345,26 +396,42 @@ static bool load_palette(os_appearance_t *appearance)
             urls[i][n++] = *p++;
         }
         urls[i][n] = 0;
-        if (!urls[i][0] || strncmp(urls[i], "https://", 8)) return false;
+        if (!urls[i][0] || strncmp(urls[i], "https://", 8)) {
+            ESP_LOGW(TAG, "palette validation failed: colors.%s URL is invalid",
+                     needed[i]);
+            return false;
+        }
     }
     os_appearance_face_t *faces[] = {&appearance->clock, &appearance->date};
-    os_appearance_icon_style_t *styles[] = {&appearance->status_wifi};
-    const char *keys[] = {"clock", "date", "wifi"};
+    os_appearance_icon_style_t *styles[] = {
+        &appearance->status_wifi, &appearance->status_companion
+    };
+    const char *keys[] = {"clock", "date", "wifi", "companion"};
     uint16_t *destinations[] = {
-        &faces[0]->color, &faces[1]->color, &styles[0]->color
+        &faces[0]->color, &faces[1]->color, &styles[0]->color,
+        &styles[1]->color
     };
     char *references[] = {
-        faces[0]->color_key, faces[1]->color_key, styles[0]->color_key
+        faces[0]->color_key, faces[1]->color_key, styles[0]->color_key,
+        styles[1]->color_key
     };
-    for (size_t i = 0; i < 3; ++i) {
+    for (size_t i = 0; i < 4; ++i) {
         if (strcmp(references[i], keys[i])) continue;
-        if (!fetch_json(urls[i], value_json, sizeof(value_json))) return false;
+        if (!fetch_json(urls[i], value_json, sizeof(value_json))) {
+            ESP_LOGW(TAG, "palette value download failed: colors.%s (%s)",
+                     keys[i], urls[i]);
+            return false;
+        }
         const char *end = value_json + strlen(value_json);
         char hex[8];
         uint32_t schema;
         if (!json_uint(value_json, end, "schema", 1, 1, &schema) ||
             !json_string(value_json, end, "value", hex, sizeof(hex), false) ||
-            !parse_color(hex, destinations[i])) return false;
+            !parse_color(hex, destinations[i])) {
+            ESP_LOGW(TAG, "palette value validation failed: colors.%s schema/value",
+                     keys[i]);
+            return false;
+        }
     }
     ESP_LOGI(TAG, "active palette values loaded (clock, date, Wi-Fi)");
     return true;
@@ -394,8 +461,12 @@ static bool load_cached_manifest(const char *url)
             memcmp(expected, actual, 64)) return false;
     }
     os_appearance_t parsed;
-    if (!read_manifest_file(MANIFEST_PATH, text, sizeof(text)) ||
-        !parse_manifest(text, &parsed)) return false;
+    const char *failure = "cached manifest unreadable or too large";
+    if (!read_manifest_file(MANIFEST_PATH, text, sizeof(text))) return false;
+    if (!parse_manifest(text, &parsed, &failure)) {
+        ESP_LOGW(TAG, "cached manifest validation failed: %s", failure);
+        return false;
+    }
     current = parsed;
     strlcpy(current_manifest_url, url, sizeof(current_manifest_url));
     ESP_LOGI(TAG, "using cached appearance manifest");
@@ -407,14 +478,22 @@ static bool download_manifest(const char *url)
     esp_http_client_config_t cfg = {
         .url = url, .timeout_ms = 15000, .buffer_size = 512,
         .crt_bundle_attach = esp_crt_bundle_attach,
+        .disable_auto_redirect = false,
+        .max_redirection_count = 5,
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) return false;
-    esp_err_t err = esp_http_client_open(client, 0);
-    if (err != ESP_OK) { esp_http_client_cleanup(client); return false; }
-    int64_t length = esp_http_client_fetch_headers(client);
-    int status = esp_http_client_get_status_code(client);
+    int64_t length = -1;
+    int status = 0;
+    esp_err_t err = open_appearance_response(client, &length, &status);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "manifest HTTPS request failed: %s", esp_err_to_name(err));
+        esp_http_client_cleanup(client);
+        return false;
+    }
     if (status < 200 || status >= 300 || length > MANIFEST_MAX_BYTES) {
+        ESP_LOGW(TAG, "manifest response rejected: HTTP %d, content-length=%lld",
+                 status, (long long)length);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
         return false;
@@ -425,7 +504,15 @@ static bool download_manifest(const char *url)
         esp_http_client_cleanup(client);
         return false;
     }
-    char data[MANIFEST_MAX_BYTES + 1];
+    char *data = malloc(MANIFEST_MAX_BYTES + 1);
+    if (!data) {
+        fclose(f);
+        unlink(MANIFEST_TEMP);
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        ESP_LOGW(TAG, "manifest download failed: not enough heap for bounded buffer");
+        return false;
+    }
     size_t total = 0;
     while (total < MANIFEST_MAX_BYTES) {
         int n = esp_http_client_read(client, data + total,
@@ -442,10 +529,21 @@ static bool download_manifest(const char *url)
     esp_http_client_cleanup(client);
 
     os_appearance_t parsed;
-    if (err != ESP_OK || (length >= 0 && total != (size_t)length) ||
-        !parse_manifest(data, &parsed)) {
+    const char *failure = "unknown validation error";
+    bool parsed_ok = err == ESP_OK &&
+        (length < 0 || total == (size_t)length) &&
+        parse_manifest(data, &parsed, &failure);
+    free(data);
+    if (!parsed_ok) {
         unlink(MANIFEST_TEMP);
-        ESP_LOGW(TAG, "manifest download failed validation; retaining last working config");
+        if (err != ESP_OK)
+            ESP_LOGW(TAG, "manifest download failed: %s (%u bytes)",
+                     esp_err_to_name(err), (unsigned)total);
+        else if (length >= 0 && total != (size_t)length)
+            ESP_LOGW(TAG, "manifest download truncated: got %u of %lld bytes",
+                     (unsigned)total, (long long)length);
+        else
+            ESP_LOGW(TAG, "manifest validation failed: %s", failure);
         return false;
     }
     if (!load_palette(&parsed))
@@ -471,18 +569,16 @@ static bool download_manifest(const char *url)
     return true;
 }
 
-void os_appearance_init(os_config_t *config)
+void os_appearance_init(const os_config_t *config)
 {
     if (!config) return;
     if (!icon_mutex) icon_mutex = xSemaphoreCreateMutex();
     memset(&current, 0, sizeof(current));
-    strlcpy(current.wallpaper_url, config->wallpaper_url, sizeof(current.wallpaper_url));
     current.font_cache_limit_bytes = 128 * 1024;
-    if (load_cached_manifest(config->appearance_manifest_url) && current.wallpaper_url[0])
-        strlcpy(config->wallpaper_url, current.wallpaper_url, sizeof(config->wallpaper_url));
+    (void)load_cached_manifest(config->appearance_manifest_url);
 }
 
-bool os_appearance_refresh(os_config_t *config)
+bool os_appearance_refresh(const os_config_t *config)
 {
     if (!config || strncmp(config->appearance_manifest_url, "https://", 8)) return false;
     // A manifest-fetch task needs a larger stack than the wallpaper worker:
@@ -492,9 +588,6 @@ bool os_appearance_refresh(os_config_t *config)
     vTaskPrioritySet(self, 5);
     bool refreshed = download_manifest(config->appearance_manifest_url);
     vTaskPrioritySet(self, previous);
-    if (!refreshed) refreshed = load_cached_manifest(config->appearance_manifest_url);
-    if (refreshed && current.wallpaper_url[0])
-        strlcpy(config->wallpaper_url, current.wallpaper_url, sizeof(config->wallpaper_url));
     return refreshed;
 }
 

@@ -38,7 +38,8 @@ typedef enum {
     JDR_PAR,    /* 5: Parameter error */
     JDR_FMT1,   /* 6: Data format error (may be broken data) */
     JDR_FMT2,   /* 7: Right format but not supported */
-    JDR_FMT3    /* 8: Not supported JPEG standard */
+    JDR_FMT3,   /* 8: Not supported JPEG standard */
+    JDR_PROGRESSIVE /* 9: Unsupported progressive scan layout or scale */
 } JRESULT;
 
 
@@ -61,6 +62,7 @@ struct JDEC {
     uint8_t *inbuf;             /* Bit stream input buffer */
     uint8_t dbit;               /* Number of bits availavble in wreg or reading bit mask */
     uint8_t scale;              /* Output scaling ratio */
+    uint8_t dc_only;            /* Progressive frame: use the complete first DC scan at 1/8 */
     uint8_t msx, msy;           /* MCU size in unit of block (width, height) */
     uint8_t qtid[3];            /* Quantization table ID of each component, Y, Cb, Cr */
     uint8_t ncomp;              /* Number of color components 1:grayscale, 3:color */

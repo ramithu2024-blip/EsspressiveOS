@@ -31,7 +31,8 @@ static esp_reset_reason_t boot_reset_reason;
 static volatile bool warning_demo_active;
 static volatile bool serial_debug_mode;
 static const uint16_t MOCHA_BASE = 0x18E5;
-static uint16_t home_region[220 * 72];
+#define HOME_STRIP_ROWS 8
+static uint16_t home_region[OS_LCD_W * HOME_STRIP_ROWS];
 static os_font_rect_t previous_text_rect[2];
 static bool previous_text_rect_valid[2];
 static bool previous_wallpaper_ready;
@@ -48,6 +49,9 @@ static os_appearance_icon_style_t previous_wifi_style;
 static os_appearance_icon_style_t previous_companion_style;
 static volatile int statusbar_test_mode = -1;
 static volatile bool icon_gallery_active;
+#ifdef ESSOS_DEV_DIAGNOSTICS
+static volatile bool clock_sweep_requested;
+#endif
 
 static void log_stack_watermark(const char *phase)
 {
@@ -56,13 +60,15 @@ static void log_stack_watermark(const char *phase)
              (unsigned)uxTaskGetStackHighWaterMark(NULL));
 }
 
-static const uint8_t digits[12][5] = {
+static const uint8_t recovery_glyphs[][5] = {
     {0x3E,0x51,0x49,0x45,0x3E}, {0x00,0x42,0x7F,0x40,0x00},
     {0x42,0x61,0x51,0x49,0x46}, {0x21,0x41,0x45,0x4B,0x31},
     {0x18,0x14,0x12,0x7F,0x10}, {0x27,0x45,0x45,0x45,0x39},
     {0x3C,0x4A,0x49,0x49,0x30}, {0x01,0x71,0x09,0x05,0x03},
     {0x36,0x49,0x49,0x49,0x36}, {0x06,0x49,0x49,0x29,0x1E},
     {0x00,0x36,0x36,0x00,0x00}, {0x08,0x08,0x08,0x08,0x08},
+    {0x7E,0x09,0x09,0x09,0x7E}, {0x7F,0x02,0x0C,0x02,0x7F},
+    {0x7F,0x09,0x09,0x09,0x06}, {0,0,0,0,0},
 };
 
 // Compact 5x7 glyphs used only for the startup power warning. This keeps the
@@ -147,25 +153,22 @@ static void draw_brownout_warning(void)
         int x = (OS_LCD_W - width) / 2;
         int y = (OS_LCD_H - total_height) / 2 +
                 (int)line * (line_height + line_gap);
-        for (int row = 0; row < line_height; ++row)
-            for (int col = 0; col < width; ++col)
-                home_region[row * width + col] = 0xF800;
-        for (size_t ch = 0; ch < chars; ++ch) {
-            const uint8_t *glyph = warning_glyph(lines[line][ch]);
-            if (!glyph) continue;
-            for (int gy = 0; gy < 7; ++gy) {
+        for (int gy = 0; gy < 7; ++gy) {
+            for (int col = 0; col < scale * width; ++col) home_region[col] = 0xF800;
+            for (size_t ch = 0; ch < chars; ++ch) {
+                const uint8_t *glyph = warning_glyph(lines[line][ch]);
+                if (!glyph) continue;
                 for (int gx = 0; gx < 5; ++gx) {
                     if (!(glyph[gy] & (1u << (4 - gx)))) continue;
                     for (int sy = 0; sy < scale; ++sy)
                         for (int sx = 0; sx < scale; ++sx) {
                             int px = (int)ch * 6 * scale + gx * scale + sx;
-                            int py = gy * scale + sy;
-                            home_region[py * width + px] = 0xFFFF;
+                            home_region[sy * width + px] = 0xFFFF;
                         }
                 }
             }
+            os_display_blit(x, y + gy * scale, width, scale, home_region);
         }
-        os_display_blit(x, y, width, line_height, home_region);
     }
 }
 
@@ -180,21 +183,22 @@ static const char *install_method_name(os_install_method_t method)
 }
 
 static void draw_recovery_buffer(const char *text, const os_appearance_face_t *face,
-                                 const os_font_rect_t *bounds, uint16_t *pixels)
+                                 const os_font_rect_t *bounds, uint16_t *pixels,
+                                 const os_text_layout_t *layout, int pixel)
 {
-    int scale = face->size >= 48 ? 5 : 2;
-    int total = (int)strlen(text) * 6 * scale - scale;
-    int start_x = face->center_x - total / 2;
-    int start_y = face->baseline_y - 7 * scale;
+    int pen = 0;
     for (const char *p = text; *p; ++p) {
-        int idx = (*p >= '0' && *p <= '9') ? *p - '0' : (*p == ':' ? 10 : 11);
+        int idx = *p >= '0' && *p <= '9' ? *p - '0' : *p == ':' ? 10 :
+                  *p == 'A' ? 12 : *p == 'M' ? 13 : *p == 'P' ? 14 : *p == ' ' ? 15 : 11;
         for (int gy = 0; gy < 7; ++gy) {
             for (int gx = 0; gx < 5; ++gx) {
-                if (!(digits[idx][gx] & (1 << gy))) continue;
-                for (int sy = 0; sy < scale; ++sy) {
-                    for (int sx = 0; sx < scale; ++sx) {
-                        int x = start_x + gx * scale + sx;
-                        int y = start_y + gy * scale + sy;
+                if (!(recovery_glyphs[idx][gx] & (1 << gy))) continue;
+                int left = layout->origin_x + os_text_scale(pen + gx * pixel, layout->scale);
+                int right = layout->origin_x + os_text_scale(pen + (gx + 1) * pixel, layout->scale);
+                int top = layout->origin_y + os_text_scale((gy - 7) * pixel, layout->scale);
+                int bottom = layout->origin_y + os_text_scale((gy - 6) * pixel, layout->scale);
+                for (int y = top; y < bottom; ++y) {
+                    for (int x = left; x < right; ++x) {
                         if (x >= bounds->x && x < bounds->x + bounds->w &&
                             y >= bounds->y && y < bounds->y + bounds->h)
                             pixels[(size_t)(y - bounds->y) * bounds->w +
@@ -203,22 +207,22 @@ static void draw_recovery_buffer(const char *text, const os_appearance_face_t *f
                 }
             }
         }
-        start_x += 6 * scale;
+        pen += 6 * pixel;
     }
 }
 
 static bool render_text_region(const char *text, unsigned face_id,
                                const os_appearance_face_t *face)
 {
-    os_font_rect_t target;
-    bool antialiased = os_font_measure(face_id, face, text, &target);
+    os_text_layout_t layout;
+    bool antialiased = os_font_measure(face_id, face, text, &layout);
+    int pixel = face->size >= 48 ? 5 : 2;
     if (!antialiased) {
-        int scale = face->size >= 48 ? 5 : 2;
-        target.w = (int)strlen(text) * 6 * scale - scale;
-        target.h = 7 * scale;
-        target.x = face->center_x - target.w / 2;
-        target.y = face->baseline_y - target.h;
+        os_font_rect_t ink = {0, -7 * pixel, ((int)strlen(text) * 6 - 1) * pixel, 7 * pixel};
+        if (!os_text_layout(&ink, face->center_x, face->baseline_y, face_id == 0, &layout))
+            return false;
     }
+    os_font_rect_t target = layout.rect;
     // Include a one-pixel fringe so faint antialias coverage is restored too.
     --target.x; --target.y; target.w += 2; target.h += 2;
     if (target.x < 0) { target.w += target.x; target.x = 0; }
@@ -236,19 +240,29 @@ static bool render_text_region(const char *text, unsigned face_id,
         region.w = (right_old > right_new ? right_old : right_new) - left;
         region.h = (bottom_old > bottom_new ? bottom_old : bottom_new) - top;
     }
-    if (region.w <= 0 || region.h <= 0 || region.w > 220 || region.h > 72)
-        return false;
-    if (os_wallpaper_ready()) {
-        if (!os_wallpaper_read_region(region.x, region.y, region.w, region.h, home_region))
+    if (target.w <= 0 || target.h <= 0 || region.w > OS_LCD_W) return false;
+    for (int y = region.y; y < region.y + region.h; y += HOME_STRIP_ROWS) {
+        int rows = region.y + region.h - y;
+        if (rows > HOME_STRIP_ROWS) rows = HOME_STRIP_ROWS;
+        os_font_rect_t strip = {region.x, y, region.w, rows};
+        if (!os_wallpaper_ready() ||
+            !os_wallpaper_read_region(strip.x, strip.y, strip.w, strip.h, home_region))
+            for (int i = 0; i < strip.w * strip.h; ++i) home_region[i] = MOCHA_BASE;
+        if (antialiased) {
+            if (!os_font_draw_buffer(face_id, face, text, home_region, &strip, &layout))
+                return false;
+        } else {
+            draw_recovery_buffer(text, face, &strip, home_region, &layout, pixel);
+        }
+        if (os_display_blit(strip.x, strip.y, strip.w, strip.h, home_region) != ESP_OK)
             return false;
-    } else {
-        for (int i = 0; i < region.w * region.h; ++i) home_region[i] = MOCHA_BASE;
     }
-    if (!os_font_draw_buffer(face_id, face, text, home_region, &region))
-        draw_recovery_buffer(text, face, &region, home_region);
-    os_display_blit(region.x, region.y, region.w, region.h, home_region);
     previous_text_rect[face_id] = target;
     previous_text_rect_valid[face_id] = true;
+    if (face_id == 0)
+        ESP_LOGI(TAG, "clock %s rendered with %s at x=%d y=%d w=%d h=%d scale=%d/256",
+                 text, antialiased ? "asset font" : "recovery font",
+                 layout.rect.x, layout.rect.y, layout.rect.w, layout.rect.h, layout.scale);
     return true;
 }
 
@@ -274,7 +288,7 @@ static void render_home(const os_config_t *cfg)
     char clock[16], date[24];
     valid = valid && tm.tm_year + 1900 >= 2020;
     if (valid) {
-        strftime(clock, sizeof(clock), cfg->clock_24_hour ? "%H:%M" : "%I:%M %p", &tm);
+        os_clock_format(clock, tm.tm_hour, tm.tm_min, cfg->clock_24_hour);
         if (!strftime(date, sizeof(date), cfg->date_format, &tm))
             strlcpy(date, "----:--:--", sizeof(date));
     } else {
@@ -283,8 +297,8 @@ static void render_home(const os_config_t *cfg)
     }
     bool wallpaper_ready = os_wallpaper_ready();
     uint32_t wallpaper_generation = os_wallpaper_generation();
-    bool wallpaper_changed = wallpaper_ready &&
-        (!previous_wallpaper_ready || wallpaper_generation != previous_wallpaper_generation);
+    bool wallpaper_changed = wallpaper_ready != previous_wallpaper_ready ||
+        wallpaper_generation != previous_wallpaper_generation;
     bool time_valid_changed = valid != (previous_time_valid != 0);
     bool fonts_ready = os_font_is_ready(0) && os_font_is_ready(1);
     static bool previous_fonts_ready;
@@ -313,10 +327,10 @@ static void render_home(const os_config_t *cfg)
                         font_change || date_appearance_changed ||
                          time_valid_changed || strcmp(cfg->date_format, previous_date_format) ||
                          strcmp(date, previous_date);
-    if (clock_changed)
-        (void)render_text_region(clock, 0, &appearance.clock);
-    if (date_changed)
-        (void)render_text_region(date, 1, &appearance.date);
+    if (clock_changed && !render_text_region(clock, 0, &appearance.clock))
+        previous_text_rect_valid[0] = false;
+    if (date_changed && !render_text_region(date, 1, &appearance.date))
+        previous_text_rect_valid[1] = false;
     if (clock_changed || date_changed) {
         ESP_LOGI(TAG, "clock/date redraw: %s %s", clock, date);
         strlcpy(previous_clock, clock, sizeof(previous_clock));
@@ -364,11 +378,19 @@ static void render_home(const os_config_t *cfg)
         strcmp(previous_status_icon_name, wifi_name) || style_changed ||
         strcmp(previous_status_icon_url, wifi_icon_url) ||
         previous_companion_connected != companion_connected ||
-        wallpaper_changed || font_change) {
+        wallpaper_changed || font_change ||
+        (clock_changed && previous_text_rect_valid[0] && previous_text_rect[0].y < 64) ||
+        (date_changed && previous_text_rect_valid[1] && previous_text_rect[1].y < 64)) {
         // Clear only the transparent status layer back to the current
         // wallpaper; there are no panels, separators, or notification badges.
-        restore_wallpaper_rect(0, 0, OS_LCD_W, 64, home_region);
-        (void)os_display_blit(0, 0, OS_LCD_W, 64, home_region);
+        for (int y = 0; y < 64; y += HOME_STRIP_ROWS) {
+            restore_wallpaper_rect(0, y, OS_LCD_W, HOME_STRIP_ROWS, home_region);
+            (void)os_display_blit(0, y, OS_LCD_W, HOME_STRIP_ROWS, home_region);
+        }
+        if (previous_text_rect_valid[0] && previous_text_rect[0].y < 64)
+            (void)render_text_region(clock, 0, &appearance.clock);
+        if (previous_text_rect_valid[1] && previous_text_rect[1].y < 64)
+            (void)render_text_region(date, 1, &appearance.date);
         if (wifi_icon_found && wifi_icon.size == wifi_style.size &&
             os_font_icon_draw(&wifi_icon, wifi_style.center_x, wifi_style.center_y,
                               wifi_style.color)) {
@@ -466,7 +488,8 @@ static void serial_command_task(void *arg)
     char line[384];
     char serial_edit_password[OS_EDIT_PASSWORD_MAX] = {0};
     bool serial_authorized = !os_config_edit_password_required();
-    printf("\nEspOS serial commands: help | debug | auth <edit-password> | auth-reset | device | wifi <ssid> <password> | wallpaper <https-url> | manifest <https-url> | timezone <IANA-name> | time | status\n");
+    puts("\nEspOS serial commands: help | debug | auth | auth-reset | device | wifi | "
+         "wallpaper | allow_insecure_wallpapers | manifest | timezone | time | status");
     while (1) {
         if (!serial_read_command(line, sizeof(line))) continue;
         if (!strcmp(line, "help")) {
@@ -476,7 +499,8 @@ static void serial_command_task(void *arg)
             printf("auth-reset            clear edit-password only (local USB recovery)\n");
             printf("device                print stable device identity and protocol metadata\n");
             printf("wifi <ssid> <password>  serial provisioning; saves to NVS\n");
-            printf("wallpaper <https-url>   change wallpaper source\nstatus\n");
+            puts("wallpaper <url|default>  preview for this session, or restore the asset pack");
+            puts("allow_insecure_wallpapers <true|false>  enable or disable HTTP wallpaper only");
             printf("manifest <https-url>    change appearance/font manifest\n");
             printf("timezone <IANA-name>    select a supported IANA timezone\n");
             printf("clock-format <12h|24h>  select clock format\n");
@@ -491,6 +515,7 @@ static void serial_command_task(void *arg)
             printf("icon-probe               exact Wi-Fi glyph, 48px, white on black\n");
             printf("icon-probe-export        stream the composited 48px PPM over USB\n");
             printf("wifi-reconnect-demo      disconnect briefly and verify automatic reconnect\n");
+            printf("clock-sweep             render every hour in both clock formats\n");
 #endif
         } else if (!strcmp(line, "debug")) {
             serial_debug_mode = true;
@@ -528,6 +553,7 @@ static void serial_command_task(void *arg)
                 printf("Edit password reset failed: %s\n", esp_err_to_name(err));
             }
         } else if ((!strncmp(line, "wifi ", 5) || !strncmp(line, "wallpaper ", 10) ||
+                    !strncmp(line, "allow_insecure_wallpapers ", 26) ||
                     !strncmp(line, "manifest ", 9) || !strncmp(line, "install ", 8) ||
                     !strncmp(line, "timezone ", 9) || !strncmp(line, "clock-format ", 13) ||
                     !strncmp(line, "date-format ", 12)) &&
@@ -561,17 +587,34 @@ static void serial_command_task(void *arg)
             printf("Installation method %s\n", err == ESP_OK ? "saved" : "failed");
         } else if (!strncmp(line, "wallpaper ", 10)) {
             const char *url = line + 10;
-            if (strncmp(url, "https://", 8) || strlen(url) >= sizeof(cfg->wallpaper_url)) {
-                printf("Use a valid HTTPS URL (max %u chars)\n", (unsigned)sizeof(cfg->wallpaper_url)-1);
+            if (!strcmp(url, "default")) {
+                puts(os_wallpaper_set_session(NULL, false) ?
+                     "Restoring the asset pack wallpaper" : "Could not restore the asset pack wallpaper");
                 continue;
             }
-            strlcpy(cfg->wallpaper_url, url, sizeof(cfg->wallpaper_url));
+            if (!cfg->allow_insecure_wallpapers && !strncasecmp(url, "http://", 7)) {
+                puts("HTTP wallpapers are disabled; use allow_insecure_wallpapers true to opt in");
+                continue;
+            }
+            if (!os_config_wallpaper_url_allowed(url, cfg->allow_insecure_wallpapers) ||
+                strlen(url) >= OS_URL_MAX) {
+                puts("Use a valid wallpaper URL without user information (max 255 bytes)");
+                continue;
+            }
+            puts(os_wallpaper_set_session(url, cfg->allow_insecure_wallpapers) ?
+                 "Downloading session wallpaper (not saved)" : "Could not start wallpaper download");
+        } else if (!strncmp(line, "allow_insecure_wallpapers ", 26)) {
+            const char *value = line + 26;
+            if (strcmp(value, "true") && strcmp(value, "false")) {
+                puts("Use allow_insecure_wallpapers true or false");
+                continue;
+            }
             os_config_t next = *cfg;
+            next.allow_insecure_wallpapers = !strcmp(value, "true");
             esp_err_t err = os_network_update(cfg, &next, serial_edit_password);
-            if (err == ESP_OK) {
-                printf("Wallpaper URL saved; downloading asynchronously\n");
-                os_wallpaper_start(cfg);
-            } else printf("Could not save wallpaper URL\n");
+            printf("allow_insecure_wallpapers: %s\n", err == ESP_OK ? value : "save failed");
+            if (err == ESP_OK && !next.allow_insecure_wallpapers)
+                os_wallpaper_disable_session_http();
         } else if (!strncmp(line, "manifest ", 9)) {
             const char *url = line + 9;
             if (strncmp(url, "https://", 8) ||
@@ -625,7 +668,12 @@ static void serial_command_task(void *arg)
                    install_method_name(cfg->install_method),
                    (unsigned)esp_get_free_heap_size(),
                     (unsigned)esp_get_minimum_free_heap_size());
+            printf("Wallpaper: %s\n", os_wallpaper_session_active() ? "session override" :
+                   (os_wallpaper_ready() ? "asset pack or factory" : "built-in background colour"));
+            printf("allow_insecure_wallpapers: %s\n", cfg->allow_insecure_wallpapers ? "true" : "false");
 #ifdef ESSOS_DEV_DIAGNOSTICS
+        } else if (!strcmp(line, "clock-sweep")) {
+            clock_sweep_requested = true;
         } else if (!strcmp(line, "wifi-reconnect-demo")) {
             bool started = os_network_test_disconnect();
             printf("Wi-Fi reconnect exercise %s; watch wifi_retry stack watermark and connected status.\n",
@@ -774,7 +822,8 @@ static void app_worker_task(void *arg)
     ESP_LOGI(TAG, "Esspressive OS v0.0.1 starting (GC9A01 240x240)");
     (void)os_network_start(&config);
     log_stack_watermark("wifi-started");
-    os_wallpaper_start(&config);
+    os_wallpaper_start();
+    os_wallpaper_refresh_appearance(&config);
     esp_err_t ota_confirm_err = esp_ota_mark_app_valid_cancel_rollback();
     if (ota_confirm_err != ESP_OK && ota_confirm_err != ESP_ERR_NOT_FOUND)
         ESP_LOGW(TAG, "could not confirm healthy OTA image (%s)",
@@ -785,6 +834,23 @@ static void app_worker_task(void *arg)
         static int64_t last_debug_metrics;
         if (++render_count % 30 == 0) log_stack_watermark("normal-render");
         int64_t ui_start = esp_timer_get_time();
+#ifdef ESSOS_DEV_DIAGNOSTICS
+        if (clock_sweep_requested) {
+            clock_sweep_requested = false;
+            os_appearance_get(&appearance);
+            int rendered = 0;
+            for (unsigned format = 0; format < 2; ++format) {
+                for (int hour = 0; hour < 24; ++hour) {
+                    char clock[9];
+                    os_clock_format(clock, hour, 0, format != 0);
+                    if (render_text_region(clock, 0, &appearance.clock)) ++rendered;
+                    vTaskDelay(1);
+                }
+            }
+            printf("Clock sweep: %d/48 rendered\n", rendered);
+            previous_clock[0] = 0;
+        }
+#endif
         if (!icon_gallery_active) render_home(&config);
         int64_t render_us = esp_timer_get_time() - ui_start;
         int64_t now_us = esp_timer_get_time();

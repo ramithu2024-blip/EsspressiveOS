@@ -1,5 +1,6 @@
 #include "os_network.h"
 #include "os_wallpaper.h"
+#include "os_appearance.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -204,7 +205,9 @@ static esp_err_t api_settings_get(httpd_req_t *req)
     // Handlers are dispatched serially by this server task.
     static char response[1800];
     static char fields[1400];
-    const char *values[] = {c->ssid, c->wallpaper_url, c->appearance_manifest_url,
+    static os_appearance_t appearance;
+    os_appearance_get(&appearance);
+    const char *values[] = {c->ssid, appearance.wallpaper_url, c->appearance_manifest_url,
         c->assets_repository, c->assets_branch, c->timezone, c->date_format,
         c->clock_24_hour ? "24h" : "12h"};
     const char *names[] = {"ssid", "wallpaper_url", "appearance_manifest_url",

@@ -51,8 +51,19 @@ assets_branch=main
 
 The manifest URL is resolved automatically to
 `https://raw.githubusercontent.com/<assets_repository>/<assets_branch>/appearance.json`.
-An optional `appearance_manifest_url` overrides that URL. Optional
-`wallpaper_url` overrides the manifest wallpaper. `timezone` is an IANA name
+An optional `appearance_manifest_url` overrides that URL. The manifest's
+`wallpaper_url` defines the permanent wallpaper. Baseline JPEGs are supported;
+large progressive JPEGs with all final DC coefficients in their first scan can
+be rendered at 1:8 scale before cropping. For other images, choose the file in
+EspOS Tether, then use **Save baseline JPEG**. Host the exported JPEG and set
+its URL in the asset pack or preview it with `wallpaper <url>`. A serial preview
+does not save the URL and ends at reboot or with `wallpaper default`.
+For a local HTTP preview host, explicitly set
+`allow_insecure_wallpapers=true` in `essos.conf`, or enter
+`allow_insecure_wallpapers true` over USB serial before setting `wallpaper <url>`.
+Disabling it clears an active or pending HTTP preview.
+HTTPS wallpapers still verify certificates and cannot redirect to HTTP.
+`timezone` is an IANA name
 from the firmware's supported selector (for example `Australia/Sydney` or
 `America/Los_Angeles`). Firmware translates it to POSIX rules internally and
 automatically applies daylight-saving transitions. The selected IANA name is
@@ -83,7 +94,8 @@ Serial commands are also available at 115200 baud:
 
 ```text
 wifi <ssid> <password>
-wallpaper <https-url>
+wallpaper <https-url|default>
+allow_insecure_wallpapers <true|false>
 manifest <https-url>
 timezone <IANA-name>
 time
@@ -116,13 +128,17 @@ builds.
 Configuration and credentials are stored in the NVS namespace `essos`. Do not
 erase NVS when updating firmware. The default partition table keeps NVS at
 `0x9000` (`0x6000` bytes), OTA metadata at `0xf000`, the factory app at
-`0x20000`, and LittleFS at `0x200000`.
+`0x20000`, and LittleFS at `0x280000`.
 
 ## Appearance and system assets
 
 The device loads `appearance.json` and compact BMF1 antialiased glyph batches
 from the configured assets repository over verified HTTPS. It caches the last
-valid manifest, wallpaper, and font batches in LittleFS for offline operation.
+valid manifest, permanent wallpaper, and font batches in LittleFS for offline
+operation. The first-install filesystem includes `factory-wallpaper.rgb565be`;
+the device deletes it only after the configured pack's clock/date fonts and
+wallpaper are ready. A serial preview uses temporary pixel files with no URL
+metadata. They are discarded when replaced, reset to the pack, or at boot.
 The included default uses a 64 px Fantasque Sans Mono Bold clock and a 20 px
 Regular date. The firmware includes only a small recovery font.
 

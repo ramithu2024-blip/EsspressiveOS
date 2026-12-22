@@ -87,6 +87,10 @@ def build(manifest_path: Path, output: Path,
         spec = manifest[name]
         source = resolve_font(manifest_path, spec["source"])
         glyphs = CLOCK_CHARS if name == "clock" else DATE_CHARS
+        if name == "clock":
+            missing = sorted(set(map(ord, glyphs)) - coverage(source))
+            if missing:
+                raise ValueError(f"clock font lacks required glyphs: {', '.join(map(repr, map(chr, missing)))}")
         (output / f"font-{name}.bmf").write_bytes(make_batch(source, spec["size"], glyphs))
 
     icons = manifest.get("icons", {})

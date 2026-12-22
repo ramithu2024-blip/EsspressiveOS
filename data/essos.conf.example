@@ -8,4 +8,5 @@ timezone=Etc/UTC
 assets_repository=ramithu2024-blip/EsspressiveOS-assets
 assets_branch=main
 # appearance_manifest_url is optional; repository/branch resolve appearance.json.
-# wallpaper_url is optional; the manifest selects the default wallpaper.
+# The manifest selects the permanent wallpaper.
+# allow_insecure_wallpapers=false
