@@ -162,6 +162,28 @@ bool os_wallpaper_read_region(int x, int y, int w, int h, uint16_t *pixels)
     return ok;
 }
 
+bool os_wallpaper_draw_background(void)
+{
+    if (!pixels_mutex) return false;
+    xSemaphoreTake(pixels_mutex, portMAX_DELAY);
+    FILE *f = ready && active_path ? fopen(active_path, "rb") : NULL;
+    bool ok = f != NULL;
+    uint16_t row[OS_LCD_W];
+    if (ok) {
+        for (int y = 0; y < OS_LCD_H; ++y) {
+            if (!read_pixels(f, 0, y, OS_LCD_W, 1, row) ||
+                os_display_blit(0, y, OS_LCD_W, 1, row) != ESP_OK) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if (f) fclose(f);
+    if (!ok) os_display_fill(0x18e5);
+    xSemaphoreGive(pixels_mutex);
+    return ok;
+}
+
 static bool superseded(void)
 {
     return transfer_session && wallpaper_refresh_requested;
@@ -544,7 +566,7 @@ static esp_err_t decode_jpeg(wallpaper_stream_t *stream, void *pool)
 }
 
 static void show_wallpaper(FILE *file, const char *path, size_t offset,
-                           bool big_endian, bool session)
+                           bool big_endian, bool session, bool draw_now)
 {
     const char *previous_session = active_session ? active_path : NULL;
     active_path = file ? path : NULL;
@@ -560,13 +582,13 @@ static void show_wallpaper(FILE *file, const char *path, size_t offset,
                 ready = false;
                 break;
             }
-            os_display_blit(0, y, OS_LCD_W, 1, row);
+            if (draw_now) os_display_blit(0, y, OS_LCD_W, 1, row);
         }
     }
     if (file) fclose(file);
     if (previous_session && (!active_path || strcmp(previous_session, active_path)))
         unlink(previous_session);
-    if (!ready) os_display_fill(0x18e5);
+    if (!ready && draw_now) os_display_fill(0x18e5);
     ++wallpaper_generation;
 }
 
@@ -591,11 +613,11 @@ void os_wallpaper_start(void)
     pack_header_t header;
     FILE *f = open_wallpaper(PACK_FILE, &header);
     if (f) {
-        show_wallpaper(f, PACK_FILE, sizeof(header), header.big_endian, false);
+        show_wallpaper(f, PACK_FILE, sizeof(header), header.big_endian, false, true);
         ESP_LOGI(TAG, "restored asset pack wallpaper from LittleFS");
     } else {
         f = open_wallpaper(FACTORY_FILE, NULL);
-        show_wallpaper(f, FACTORY_FILE, 0, true, false);
+        show_wallpaper(f, FACTORY_FILE, 0, true, false, true);
         if (f) ESP_LOGI(TAG, "restored factory wallpaper from LittleFS");
     }
     xSemaphoreGive(pixels_mutex);
@@ -627,7 +649,10 @@ static esp_err_t activate_wallpaper(void)
     }
     if (transfer_session || !active_session) {
         f = fopen(destination, "rb");
-        show_wallpaper(f, destination, offset, big_endian, transfer_session);
+        // Defer permanent asset-pack repaint to render_home so the wallpaper
+        // and its clock/date overlays are refreshed as one ordered redraw.
+        show_wallpaper(f, destination, offset, big_endian, transfer_session,
+                       transfer_session);
         if (!ready) {
             xSemaphoreGive(pixels_mutex);
             os_wallpaper_start();
