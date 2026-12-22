@@ -279,17 +279,40 @@ static bool render_text_region(const char *text, unsigned face_id,
     return true;
 }
 
-static void clear_previous_text(unsigned face_id)
+static os_font_rect_t text_dirty_rect(const os_text_layout_t *layout)
 {
-    if (!previous_text_rect_valid[face_id]) return;
-    os_font_rect_t rect = previous_text_rect[face_id];
-    for (int y = rect.y; y < rect.y + rect.h; y += HOME_STRIP_ROWS) {
-        int rows = rect.y + rect.h - y;
-        if (rows > HOME_STRIP_ROWS) rows = HOME_STRIP_ROWS;
-        restore_wallpaper_rect(rect.x, y, rect.w, rows, home_region);
-        (void)os_display_blit(rect.x, y, rect.w, rows, home_region);
+    os_font_rect_t rect = layout->rect;
+    --rect.x; --rect.y; rect.w += 2; rect.h += 2;
+    if (rect.x < 0) { rect.w += rect.x; rect.x = 0; }
+    if (rect.y < 0) { rect.h += rect.y; rect.y = 0; }
+    if (rect.x + rect.w > OS_LCD_W) rect.w = OS_LCD_W - rect.x;
+    if (rect.y + rect.h > OS_LCD_H) rect.h = OS_LCD_H - rect.y;
+    return rect;
+}
+
+static os_font_rect_t rect_union(os_font_rect_t a, os_font_rect_t b)
+{
+    int left = a.x < b.x ? a.x : b.x;
+    int top = a.y < b.y ? a.y : b.y;
+    int right_a = a.x + a.w, right_b = b.x + b.w;
+    int bottom_a = a.y + a.h, bottom_b = b.y + b.h;
+    int right = right_a > right_b ? right_a : right_b;
+    int bottom = bottom_a > bottom_b ? bottom_a : bottom_b;
+    return (os_font_rect_t){left, top, right - left, bottom - top};
+}
+
+static bool draw_text_layer(const char *text, unsigned face_id,
+                            const os_appearance_face_t *face,
+                            const os_text_layout_t *layout, bool antialiased,
+                            const os_font_rect_t *strip)
+{
+    if (antialiased)
+        return os_font_draw_buffer(face_id, face, text, home_region, strip, layout);
+    else {
+        int pixel = face->size >= 48 ? 5 : 2;
+        draw_recovery_buffer(text, face, strip, home_region, layout, pixel);
+        return true;
     }
-    previous_text_rect_valid[face_id] = false;
 }
 
 static bool render_clock_group(const char *clock, int hour, bool valid,
@@ -313,11 +336,11 @@ static bool render_clock_group(const char *clock, int hour, bool valid,
     small_face.color = appearance->meridiem.color;
     strlcpy(small_face.batch_url, appearance->meridiem.batch_url,
             sizeof(small_face.batch_url));
+    os_text_layout_t small_layout = {0};
+    bool small_antialiased = false;
     if (meridiem_text[0]) {
         main_face.center_x = 0;
         small_face.center_x = 0;
-        os_text_layout_t small_layout;
-        bool small_antialiased;
         if (!measure_text_region(clock, 0, &main_face, &main_layout,
                                  &main_antialiased) ||
             !measure_text_region(meridiem_text, 2, &small_face, &small_layout,
@@ -334,16 +357,60 @@ static bool render_clock_group(const char *clock, int hour, bool valid,
             return false;
         main_face.center_x = (uint8_t)main_center;
         small_face.center_x = (uint8_t)small_center;
+        if (!measure_text_region(clock, 0, &main_face, &main_layout,
+                                 &main_antialiased) ||
+            !measure_text_region(meridiem_text, 2, &small_face, &small_layout,
+                                 &small_antialiased))
+            return false;
     } else {
         main_face.center_x = appearance->clock.center_x;
     }
-    bool ok = render_text_region(clock, 0, &main_face);
-    if (!meridiem_text[0]) {
-        clear_previous_text(2);
-        return ok;
+    if (!meridiem_text[0] &&
+        !measure_text_region(clock, 0, &main_face, &main_layout,
+                             &main_antialiased))
+        return false;
+
+    os_font_rect_t main_rect = text_dirty_rect(&main_layout);
+    os_font_rect_t dirty = main_rect;
+    if (meridiem_text[0])
+        dirty = rect_union(dirty, text_dirty_rect(&small_layout));
+    if (previous_text_rect_valid[0])
+        dirty = rect_union(dirty, previous_text_rect[0]);
+    if (previous_text_rect_valid[2])
+        dirty = rect_union(dirty, previous_text_rect[2]);
+    if (dirty.w <= 0 || dirty.h <= 0 || dirty.w > OS_LCD_W ||
+        dirty.x < 0 || dirty.y < 0 || dirty.x + dirty.w > OS_LCD_W ||
+        dirty.y + dirty.h > OS_LCD_H)
+        return false;
+
+    // Clock and meridiem are a single transparent foreground group. Restore
+    // wallpaper once per bounded strip, blend both alpha masks, then transfer.
+    for (int y = dirty.y; y < dirty.y + dirty.h; y += HOME_STRIP_ROWS) {
+        int rows = dirty.y + dirty.h - y;
+        if (rows > HOME_STRIP_ROWS) rows = HOME_STRIP_ROWS;
+        os_font_rect_t strip = {dirty.x, y, dirty.w, rows};
+        restore_wallpaper_rect(strip.x, strip.y, strip.w, strip.h, home_region);
+        if (!draw_text_layer(clock, 0, &main_face, &main_layout,
+                             main_antialiased, &strip))
+            return false;
+        if (meridiem_text[0] &&
+            !draw_text_layer(meridiem_text, 2, &small_face, &small_layout,
+                             small_antialiased, &strip))
+            return false;
+        if (os_display_blit(strip.x, strip.y, strip.w, strip.h, home_region) != ESP_OK)
+            return false;
     }
-    bool small_ok = render_text_region(meridiem_text, 2, &small_face);
-    return ok && small_ok;
+    previous_text_rect[0] = main_rect;
+    previous_text_rect_valid[0] = true;
+    previous_text_rect_valid[2] = false;
+    if (meridiem_text[0]) {
+        previous_text_rect[2] = text_dirty_rect(&small_layout);
+        previous_text_rect_valid[2] = true;
+    }
+    ESP_LOGI(TAG, "clock group %s %s rendered in shared dirty region x=%d y=%d w=%d h=%d",
+             clock, meridiem_text[0] ? meridiem_text : "--",
+             dirty.x, dirty.y, dirty.w, dirty.h);
+    return true;
 }
 
 static void restore_wallpaper_rect(int x, int y, int w, int h, uint16_t *pixels)
