@@ -9,6 +9,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "essos.conf"
 DEST = ROOT / "data" / "essos.conf"
 LIMITS = {
+    "setup_brand": 31,
+    "setup_welcome": 71,
     "wifi_ssid": 32,
     "wifi_password": 64,
     "allow_insecure_wallpapers": 5,

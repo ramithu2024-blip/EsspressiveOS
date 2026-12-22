@@ -2,6 +2,9 @@
 # Keep the real file private (Git ignores it). Wi-Fi and timezone values in this
 # file override NVS only when explicitly set; omitted keys preserve saved values.
 installation_method=preconfigured
+# Optional EspOS Setup branding; defaults to EspOS and the standard welcome.
+setup_brand=EspOS
+setup_welcome=Thanks for installing EspOS!
 wifi_ssid=YOUR_WIFI_NAME
 wifi_password=YOUR_WIFI_PASSWORD
 # Supported IANA timezone; DST is automatic. See docs/timezones.md.

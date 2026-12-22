@@ -42,12 +42,18 @@ Edit the values locally:
 
 ```ini
 installation_method=preconfigured
+setup_brand=EspOS
+setup_welcome=Thanks for installing EspOS!
 wifi_ssid=YOUR_WIFI_NAME
 wifi_password=YOUR_WIFI_PASSWORD
 timezone=Etc/UTC
 assets_repository=ramithu2024-blip/EsspressiveOS-assets
 assets_branch=main
 ```
+
+`setup_brand` and `setup_welcome` customize the offline EspOS Setup welcome
+screen. The separate setup image is built with `pio run -e esp32-c3-setup`;
+runtime builds remain `esp32-c3-os` and `esp32-c3-os-dev`.
 
 The manifest URL is resolved automatically to
 `https://raw.githubusercontent.com/<assets_repository>/<assets_branch>/appearance.json`.
