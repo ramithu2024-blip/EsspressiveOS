@@ -7,6 +7,9 @@ setup_brand=EspOS
 setup_welcome=Thanks for installing EspOS!
 wifi_ssid=YOUR_WIFI_NAME
 wifi_password=YOUR_WIFI_PASSWORD
+# Optional signed runtime release manifest. The setup UI/USB command can install
+# this runtime only after connecting with the configured Wi-Fi credentials.
+# runtime_manifest_url=https://releases.example.invalid/esp-os/ota.manifest
 # Supported IANA timezone; DST is automatic. See docs/timezones.md.
 timezone=Etc/UTC
 clock_format=24h

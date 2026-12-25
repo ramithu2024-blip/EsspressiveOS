@@ -7,15 +7,24 @@
 
 #include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "esp_event.h"
 #include "esp_littlefs.h"
+#include "esp_netif.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_ota_ops.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_err.h"
+#include "esp_wifi.h"
+#include "esp_wifi_default.h"
+#include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/event_groups.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "os_display.h"
+#include "os_ota.h"
 #include "setup_state.h"
 
 #define TOUCH_SDA GPIO_NUM_4
@@ -23,6 +32,11 @@
 #define TOUCH_INT GPIO_NUM_0
 #define TOUCH_RST GPIO_NUM_1
 #define TOUCH_ADDR 0x15
+#define OTA_CONNECTED BIT0
+#define OTA_CONNECT_FAILED BIT1
+#define SETUP_SSID_MAX 32
+#define SETUP_PASSWORD_MAX 64
+#define SETUP_MANIFEST_MAX 384
 
 typedef struct {
     char brand[32];
@@ -43,6 +57,12 @@ static int64_t last_touch_us;
 static uint16_t frame[OS_LCD_W * OS_LCD_H];
 static QueueHandle_t input_queue;
 static i2c_master_dev_handle_t touch_device;
+static char install_ssid[SETUP_SSID_MAX + 1];
+static char install_password[SETUP_PASSWORD_MAX + 1];
+static char runtime_manifest[SETUP_MANIFEST_MAX];
+static char install_status[80] = "WAITING FOR INSTALL COMMAND";
+static EventGroupHandle_t ota_events;
+static bool ota_wifi_started;
 
 static void canvas_rect(int x, int y, int w, int h, uint16_t color)
 {
@@ -181,6 +201,15 @@ static void branding_load(void)
             strlcpy(branding.brand, value, sizeof(branding.brand));
         else if (!strcmp(line, "setup_welcome") && *value)
             strlcpy(branding.welcome, value, sizeof(branding.welcome));
+        else if (!strcmp(line, "wifi_ssid") && strlen(value) <= SETUP_SSID_MAX)
+            strlcpy(install_ssid, value, sizeof(install_ssid));
+        else if (!strcmp(line, "wifi_password") &&
+                 strlen(value) <= SETUP_PASSWORD_MAX)
+            strlcpy(install_password, value, sizeof(install_password));
+        else if (!strcmp(line, "runtime_manifest_url") &&
+                 strlen(value) < sizeof(runtime_manifest) &&
+                 !strncmp(value, "https://", 8))
+            strlcpy(runtime_manifest, value, sizeof(runtime_manifest));
     }
     fclose(file);
 }
@@ -259,8 +288,14 @@ static void render(void)
         draw_wrapped(93, "DOWNLOAD ESPOS TETHER FROM GITHUB. CONNECT THIS DEVICE WITH A USB DATA CABLE.", muted, 1);
         draw_centered(163, "DEVICE ID", accent, 1);
         draw_centered(177, device_id, ink, 1);
-        button(48, 203, 144, "BACK", true);
-        if (!touch_ready) draw_centered(226, "USB SERIAL: BACK", muted, 1);
+        if (runtime_manifest[0] && install_ssid[0]) {
+            button(22, 203, 88, "BACK", true);
+            button(118, 203, 100, "INSTALL", false);
+            if (!touch_ready) draw_centered(226, "SERIAL: BACK OR INSTALL", muted, 1);
+        } else {
+            button(48, 203, 144, "BACK", true);
+            if (!touch_ready) draw_centered(226, "USB SERIAL: BACK", muted, 1);
+        }
         break;
     case SETUP_SCREEN_WIFI:
         draw_centered(61, "WI-FI SETUP", ink, 2);
@@ -269,6 +304,12 @@ static void render(void)
         draw_centered(174, device_id, ink, 1);
         button(48, 203, 144, "BACK", true);
         if (!touch_ready) draw_centered(226, "USB SERIAL: BACK", muted, 1);
+        break;
+    case SETUP_SCREEN_INSTALL:
+        draw_centered(61, "INSTALL ESPOS", ink, 2);
+        draw_wrapped(105, install_status, accent, 1);
+        canvas_rect(24, 177, 192, 10, 0x2129);
+        button(48, 203, 144, "BACK", true);
         break;
     }
     ESP_ERROR_CHECK(os_display_blit(0, 0, OS_LCD_W, OS_LCD_H, frame));
@@ -296,6 +337,9 @@ static void poll_touch(void)
     else if (screen == SETUP_SCREEN_METHOD) {
         if (y >= 80 && y < 145) event = SETUP_EVENT_USB;
         else if (y >= 145) event = SETUP_EVENT_WIFI;
+    } else if (screen == SETUP_SCREEN_USB && runtime_manifest[0] &&
+               install_ssid[0] && y >= 190 && x >= 112) {
+        event = SETUP_EVENT_INSTALL;
     }
     (void)xQueueSend(input_queue, &event, 0);
 }
@@ -303,8 +347,8 @@ static void poll_touch(void)
 static void serial_navigation_task(void *arg)
 {
     (void)arg;
-    char line[24];
-    puts("Setup navigation over USB serial: NEXT, BACK, USB, or WIFI.");
+    char line[40];
+    puts("Setup USB commands: NEXT, BACK, USB, WIFI, INSTALL.");
     for (;;) {
         if (!fgets(line, sizeof(line), stdin)) {
             vTaskDelay(pdMS_TO_TICKS(100));
@@ -319,9 +363,99 @@ static void serial_navigation_task(void *arg)
             event = SETUP_EVENT_USB;
         else if (!strncasecmp(line, "WIFI", 4) || line[0] == 'w' || line[0] == 'W')
             event = SETUP_EVENT_WIFI;
+        else if (!strncasecmp(line, "INSTALL", 7))
+            event = SETUP_EVENT_INSTALL;
         else continue;
         (void)xQueueSend(input_queue, &event, portMAX_DELAY);
     }
+}
+
+static void ota_wifi_event(void *context, esp_event_base_t base, int32_t id,
+                           void *event_data)
+{
+    (void)context;
+    (void)event_data;
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        (void)esp_wifi_connect();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        xEventGroupClearBits(ota_events, OTA_CONNECTED);
+        (void)esp_wifi_connect();
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        xEventGroupSetBits(ota_events, OTA_CONNECTED);
+    }
+}
+
+static bool ota_wifi_connect(void)
+{
+    if (!install_ssid[0] || !runtime_manifest[0]) return false;
+    if (ota_wifi_started) {
+        EventBits_t bits = xEventGroupWaitBits(ota_events, OTA_CONNECTED,
+            pdFALSE, pdTRUE, pdMS_TO_TICKS(45000));
+        return (bits & OTA_CONNECTED) != 0;
+    }
+    esp_err_t err = nvs_flash_init();
+    if (err != ESP_OK || esp_netif_init() != ESP_OK ||
+        esp_event_loop_create_default() != ESP_OK ||
+        !esp_netif_create_default_wifi_sta()) return false;
+    wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
+    if (esp_wifi_init(&init) != ESP_OK) return false;
+    ota_events = xEventGroupCreate();
+    if (!ota_events) return false;
+    if (esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+            ota_wifi_event, NULL, NULL) != ESP_OK ||
+        esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+            ota_wifi_event, NULL, NULL) != ESP_OK) return false;
+    wifi_config_t config = {0};
+    memcpy(config.sta.ssid, install_ssid, strlen(install_ssid));
+    memcpy(config.sta.password, install_password, strlen(install_password));
+    if (esp_wifi_set_mode(WIFI_MODE_STA) != ESP_OK ||
+        esp_wifi_set_config(WIFI_IF_STA, &config) != ESP_OK ||
+        esp_wifi_start() != ESP_OK) return false;
+    ota_wifi_started = true;
+    EventBits_t bits = xEventGroupWaitBits(ota_events, OTA_CONNECTED,
+        pdFALSE, pdTRUE, pdMS_TO_TICKS(45000));
+    return (bits & OTA_CONNECTED) != 0;
+}
+
+static void ota_progress(size_t received, size_t total, void *context)
+{
+    (void)context;
+    if (!total) return;
+    unsigned percent = (unsigned)(received * 100 / total);
+    snprintf(install_status, sizeof(install_status), "DOWNLOADING SIGNED IMAGE %u%%",
+             percent);
+    canvas_rect(24, 177, 192, 10, 0x2129);
+    canvas_rect(24, 177, (int)(192 * percent / 100), 10, 0x7DFF);
+    ESP_ERROR_CHECK(os_display_blit(0, 0, OS_LCD_W, OS_LCD_H, frame));
+}
+
+static void install_runtime(void)
+{
+    if (!runtime_manifest[0] || !install_ssid[0]) {
+        puts("Runtime install needs wifi_ssid and runtime_manifest_url in LittleFS essos.conf.");
+        strlcpy(install_status, "CONFIGURE WI-FI AND SIGNED MANIFEST", sizeof(install_status));
+        render();
+        return;
+    }
+    strlcpy(install_status, "CONNECTING TO CONFIGURED WI-FI", sizeof(install_status));
+    render();
+    if (!ota_wifi_connect()) {
+        puts("Runtime install stopped: configured Wi-Fi connection failed.");
+        strlcpy(install_status, "WI-FI CONNECTION FAILED", sizeof(install_status));
+        render();
+        return;
+    }
+    strlcpy(install_status, "VERIFYING SIGNED RUNTIME", sizeof(install_status));
+    render();
+    esp_err_t err = os_ota_install(runtime_manifest, ota_progress, NULL);
+    if (err != ESP_OK) {
+        printf("Runtime install rejected or failed safely: %s\n", esp_err_to_name(err));
+        strlcpy(install_status, "INSTALL FAILED - SAFE TO RETRY", sizeof(install_status));
+        render();
+        return;
+    }
+    puts("Signed EspOS runtime staged; restarting into the new image.");
+    esp_restart();
 }
 
 void app_main(void)
@@ -332,8 +466,9 @@ void app_main(void)
     touch_ready = touch_init();
     input_queue = xQueueCreate(4, sizeof(setup_event_t));
     if (!input_queue) ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
-    if (!touch_ready)
-        xTaskCreate(serial_navigation_task, "setup_serial_nav", 3072, NULL, 2, NULL);
+    if (xTaskCreate(serial_navigation_task, "setup_serial_nav", 4096,
+                    NULL, 2, NULL) != pdPASS)
+        ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
     if (touch_ready)
         ESP_LOGI(TAG, "offline OOBE started; touch controller ID=0x%02x device=%s",
                  touch_chip_id, device_id);
@@ -345,7 +480,13 @@ void app_main(void)
         poll_touch();
         setup_event_t event;
         if (xQueueReceive(input_queue, &event, 0) == pdTRUE) {
-            setup_dispatch(event);
+            if (event == SETUP_EVENT_INSTALL) {
+                setup_dispatch(event);
+                render();
+                install_runtime();
+            } else {
+                setup_dispatch(event);
+            }
             render();
         }
         vTaskDelay(pdMS_TO_TICKS(30));

@@ -8,6 +8,10 @@ int main(void)
     assert(screen == SETUP_SCREEN_METHOD);
     screen = setup_state_transition(screen, SETUP_EVENT_USB);
     assert(screen == SETUP_SCREEN_USB);
+    screen = setup_state_transition(screen, SETUP_EVENT_INSTALL);
+    assert(screen == SETUP_SCREEN_INSTALL);
+    screen = setup_state_transition(screen, SETUP_EVENT_BACK);
+    assert(screen == SETUP_SCREEN_USB);
     screen = setup_state_transition(screen, SETUP_EVENT_BACK);
     assert(screen == SETUP_SCREEN_METHOD);
     screen = setup_state_transition(screen, SETUP_EVENT_WIFI);

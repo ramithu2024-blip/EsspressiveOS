@@ -13,6 +13,7 @@ LIMITS = {
     "setup_welcome": 71,
     "wifi_ssid": 32,
     "wifi_password": 64,
+    "runtime_manifest_url": 383,
     "allow_insecure_wallpapers": 5,
     "appearance_manifest_url": 255,
     "assets_repository": 95,
@@ -56,6 +57,10 @@ def main() -> int:
         if key == "installation_method":
             if value not in METHODS:
                 raise ValueError(f"{SOURCE}:{number}: expected one of {', '.join(sorted(METHODS))}")
+        elif key == "runtime_manifest_url" and (
+            not value.startswith("https://") or any(ch.isspace() for ch in value)
+        ):
+            raise ValueError(f"{SOURCE}:{number}: runtime_manifest_url must be an HTTPS URL")
         elif len(value.encode("utf-8")) > LIMITS[key]:
             raise ValueError(f"{SOURCE}:{number}: {key} exceeds {LIMITS[key]} UTF-8 bytes")
         elif key == "allow_insecure_wallpapers" and value not in {"true", "false"}:
@@ -84,7 +89,8 @@ def main() -> int:
     DEST.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(SOURCE, DEST)
     print(f"Staged {SOURCE.name} as {DEST.relative_to(ROOT)} (ignored by Git).")
-    print("Run `pio run -e esp32-c3-os -t uploadfs` to install it.")
+    print("For the runtime image, run `pio run -e esp32-c3-os -t uploadfs`.")
+    print("For first-time Setup provisioning, use `pio run -e esp32-c3-setup -t uploadfs`; this replaces LittleFS.")
     return 0
 
 

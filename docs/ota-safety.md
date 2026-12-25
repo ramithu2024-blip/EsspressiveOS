@@ -40,12 +40,15 @@ constants, but documents PureEdDSA verification as not implemented; it cannot
 be treated as a working Ed25519 verifier. Do not use unsigned or checksum-only
 device updates.
 
-There is currently no firmware-upgrade initiation path in the serial shell,
-recovery WebUI, or companion app; those interfaces cannot start an update.
-Any future updater must first require a valid, explicitly configured
-edit-settings password and require the user to create one if absent. Password
-authentication is only an authorization gate: it must not replace, weaken, or
-skip the independent signature, checksum, target, and image validation checks.
+The separate OOBE Setup target now exposes a local USB/touch-confirmed runtime
+install path. It reads station credentials and an HTTPS signed-manifest URL
+from the staged private `essos.conf`, then uses the same `os_ota_install`
+signature, target, digest, and slot validation as the runtime shell. It writes
+only the inactive OTA application slot and relies on the runtime's existing
+boot-health confirmation/rollback. This initial-install path is not available
+through the open recovery AP. Production trust still requires an externally
+provided public-key header; the development-only Setup target uses the
+development root.
 
 ## Release artifacts
 
@@ -57,8 +60,8 @@ Release. Verify a downloaded artifact with:
 sha256sum --check SHA256SUMS
 ```
 
-This release workflow does not imply the device can install the image over
-the air. Signed release metadata and the firmware updater remain unimplemented.
+Signed release artifacts can be installed by the OOBE Setup path when the
+device has the matching trusted OTA public key and configured station access.
 
 ## Options requiring explicit decision
 

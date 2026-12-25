@@ -55,6 +55,30 @@ assets_branch=main
 screen. The separate setup image is built with `pio run -e esp32-c3-setup`;
 runtime builds remain `esp32-c3-os` and `esp32-c3-os-dev`.
 
+## Installing the EspOS runtime from Setup
+
+EspOS Setup can install a signed runtime release into the inactive OTA slot.
+For a preconfigured installation, set `wifi_ssid`, optional `wifi_password`,
+and `runtime_manifest_url` in the private root `essos.conf`, then run
+`python tools/stage_install_config.py` and upload that filesystem with
+`pio run -e esp32-c3-setup -t uploadfs`. The manifest must be HTTPS and signed
+for the `EspOs` / `esp32-c3` target by the OTA public key embedded in Setup.
+
+On the Setup USB screen, choose **INSTALL**, or send `INSTALL` over its local
+USB serial console. Setup joins the configured station, verifies the signed
+manifest and image using the shared `os_ota_install` implementation, stages
+only the inactive application slot, and reboots. A successful runtime health
+check marks that image valid; ESP-IDF rollback remains enabled. NVS and
+LittleFS are not erased, so the runtime can import the staged configuration.
+
+`esp32-c3-setup` uses only the externally provided production public key when
+`ESSOS_OTA_PROD_KEY_HEADER` is configured. `esp32-c3-setup-dev` is explicitly
+development-only and uses the existing development signing root. Both paths
+retain HTTPS certificate verification and signed-manifest validation. Setup
+does not accept image bytes or credentials over the open recovery AP. Without
+configured Wi-Fi, manifest, and a matching trust root, installation stops
+without changing the active partition.
+
 The manifest URL is resolved automatically to
 `https://raw.githubusercontent.com/<assets_repository>/<assets_branch>/appearance.json`.
 An optional `appearance_manifest_url` overrides that URL. The manifest's
