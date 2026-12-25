@@ -1,4 +1,5 @@
 #include "os_font.h"
+#include "os_icon_policy.h"
 
 #include <stdio.h>
 #include <limits.h>
@@ -97,13 +98,7 @@ static uint32_t crc32(const uint8_t *p, size_t len)
 
 static bool persistent_icon_name(const char *name)
 {
-    return name && (!strcmp(name, "nf-md-wifi_sync") ||
-                    !strcmp(name, "nf-md-wifi") ||
-                    !strcmp(name, "nf-md-wifi_lock") ||
-                    !strcmp(name, "nf-md-wifi_lock_open") ||
-                    !strcmp(name, "nf-md-wifi_alert") ||
-                    !strcmp(name, "nf-md-wifi_cog") ||
-                    !strcmp(name, "nf-md-connection"));
+    return os_appearance_icon_is_persistent(name);
 }
 
 static bool icon_path(const os_appearance_icon_t *icon, char *path, size_t cap)

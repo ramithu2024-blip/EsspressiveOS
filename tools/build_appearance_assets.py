@@ -15,7 +15,8 @@ from fontTools.ttLib import TTFont
 
 CLOCK_CHARS = "0123456789:"
 MERIDIEM_CHARS = "AMP "
-DATE_CHARS = "0123456789:-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz, "
+DATE_CHARS = "0123456789:/.-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz, "
+PERSISTENT_ICONS = {"nf-md-wifi_sync", "nf-md-wifi_alert", "nf-md-wifi_cog"}
 NERD_GLYPHS = {
     "nf-md-wifi": 0xF05A9,
     "nf-md-wifi_lock": 0xF16BF,
@@ -88,10 +89,11 @@ def build(manifest_path: Path, output: Path,
         spec = manifest[name]
         source = resolve_font(manifest_path, spec["source"])
         glyphs = CLOCK_CHARS if name == "clock" else DATE_CHARS
-        if name == "clock":
-            missing = sorted(set(map(ord, glyphs)) - coverage(source))
-            if missing:
-                raise ValueError(f"clock font lacks required glyphs: {', '.join(map(repr, map(chr, missing)))}")
+        missing = sorted(set(map(ord, glyphs)) - coverage(source))
+        if missing:
+            raise ValueError(
+                f"{name} font lacks required glyphs: "
+                f"{', '.join(map(repr, map(chr, missing)))}")
         (output / f"font-{name}.bmf").write_bytes(make_batch(source, spec["size"], glyphs))
     clock_spec = manifest["clock"]
     source = resolve_font(manifest_path, clock_spec["source"])
@@ -104,9 +106,14 @@ def build(manifest_path: Path, output: Path,
     (output / meridiem_filename).write_bytes(meridiem_batch)
 
     icons = manifest.get("icons", {})
-    requested = {**{name: {"codepoint": cp, "size": 20, "persistent": name in
-                           {"nf-md-wifi_sync", "nf-md-wifi_alert", "nf-md-wifi_cog"}}
+    status = manifest.get("status_bar", {})
+    wifi_size = int(status.get("wifi", {}).get("size", 48))
+    companion_size = int(status.get("companion", {}).get("size", 48))
+    requested = {**{name: {"codepoint": cp, "size": wifi_size, "persistent": name in PERSISTENT_ICONS}
                   for name, cp in NERD_GLYPHS.items()}, **icons}
+    for name, item in requested.items():
+        item["persistent"] = name in PERSISTENT_ICONS
+        item["size"] = companion_size if name == "nf-md-connection" else wifi_size
     text_sources = [resolve_font(manifest_path, manifest[n]["source"])
                     for n in ("clock", "date")]
     override = manifest.get("icon_font")
@@ -148,8 +155,7 @@ def build(manifest_path: Path, output: Path,
             "codepoint": int(item["codepoint"]),
             "size": int(item.get("size", 20)),
             "batch_url": icon_files[name],
-            "persistent": bool(item.get("persistent", name in
-                               {"nf-md-wifi_sync", "nf-md-wifi_alert", "nf-md-wifi_cog"})),
+            "persistent": name in PERSISTENT_ICONS,
         }
         for name, item in requested.items()
     }

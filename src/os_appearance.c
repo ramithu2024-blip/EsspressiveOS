@@ -1,4 +1,5 @@
 #include "os_appearance.h"
+#include "os_icon_policy.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -182,14 +183,7 @@ static bool parse_icons(const char *json, const char *root_end)
         const char *persistent = value_for(begin, item_end, "persistent");
         if (!persistent || (*persistent != 't' && *persistent != 'f')) return false;
         icon->persistent = *persistent == 't';
-        bool required_persistent =
-            !strcmp(name, "nf-md-wifi") ||
-            !strcmp(name, "nf-md-wifi_lock") ||
-            !strcmp(name, "nf-md-wifi_lock_open") ||
-            !strcmp(name, "nf-md-wifi_sync") ||
-            !strcmp(name, "nf-md-wifi_alert") ||
-            !strcmp(name, "nf-md-wifi_cog") ||
-            !strcmp(name, "nf-md-connection");
+        bool required_persistent = os_appearance_icon_is_persistent(name);
         if (icon->persistent != required_persistent) return false;
         icon->codepoint = cp;
         icon->size = (uint8_t)size;

@@ -552,7 +552,9 @@ static void render_home(const os_config_t *cfg)
             (void)render_clock_group(clock, valid ? tm.tm_hour : -1, valid, &appearance);
         if (previous_text_rect_valid[1] && previous_text_rect[1].y < 64)
             (void)render_text_region(date, 1, &appearance.date);
-        if (wifi_icon_found && wifi_icon.size == wifi_style.size &&
+        bool wifi_icon_prepared = wifi_icon_found &&
+                                  os_font_icon_prepare(&wifi_icon);
+        if (wifi_icon_prepared && wifi_icon.size == wifi_style.size &&
             os_font_icon_draw(&wifi_icon, wifi_style.center_x, wifi_style.center_y,
                               wifi_style.color)) {
             ESP_LOGI(TAG, "Wi-Fi status glyph %s state=%d security=%d",
@@ -564,7 +566,8 @@ static void render_home(const os_config_t *cfg)
         if (companion_connected) {
             os_appearance_icon_t companion;
             if (os_appearance_icon_find("nf-md-connection", &companion) &&
-                companion.size == companion_style.size)
+                companion.size == companion_style.size &&
+                os_font_icon_prepare(&companion))
                 (void)os_font_icon_draw(&companion, companion_style.center_x,
                                         companion_style.center_y,
                                         companion_style.color);
