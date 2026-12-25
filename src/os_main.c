@@ -446,6 +446,8 @@ static void render_home(const os_config_t *cfg)
     uint32_t wallpaper_generation = os_wallpaper_generation();
     bool wallpaper_changed = wallpaper_ready != previous_wallpaper_ready ||
         wallpaper_generation != previous_wallpaper_generation;
+    if (wallpaper_changed && previous_wallpaper_generation != 0)
+        (void)os_wallpaper_draw_background();
     bool time_valid_changed = valid != (previous_time_valid != 0);
     bool fonts_ready = os_font_is_ready(0) && os_font_is_ready(1) &&
                        os_font_meridiem_ready();

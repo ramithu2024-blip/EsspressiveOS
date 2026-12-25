@@ -18,7 +18,7 @@
 #include "os_font.h"
 #include "os_appearance.h"
 #include "os_network.h"
-#include "jpeg/tjpgd.h"
+#include "os_timezone.h"
 
 #define FS "/littlefs"
 #define FACTORY_FILE FS "/factory-wallpaper.rgb565be"
@@ -26,14 +26,12 @@
 #define STAGE_FILE FS "/wallpaper-stage.tmp"
 #define SESSION_A FS "/wallpaper-session-a.tmp"
 #define SESSION_B FS "/wallpaper-session-b.tmp"
-#define MAX_JPEG_BYTES (1536 * 1024)
 #define SYSTEM_RGB_BYTES (OS_LCD_W * OS_LCD_H * 2)
 #define WALLPAPER_ATTEMPTS 3
 #define WALLPAPER_REDIRECTS 5
 #define WALLPAPER_URL_CAPACITY 512
 #define WALLPAPER_TIMEOUT_MS 10000
 #define WALLPAPER_ATTEMPT_US (90LL * 1000000)
-#define JPEG_POOL_BYTES 8192u
 
 static const char *TAG = "wallpaper";
 static portMUX_TYPE wallpaper_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -59,11 +57,6 @@ static char transfer_url[OS_URL_MAX];
 static char pending_session_url[OS_URL_MAX];
 static bool transfer_session;
 static os_config_t appearance_config;
-static FILE *rgb_out;
-static uint16_t source_x[OS_LCD_W], source_y[OS_LCD_H];
-static int decoded_width, output_x, output_y;
-static uint16_t tilebuf[OS_LCD_W * 16];
-static bool cache_write_failed;
 static atomic_uint allocation_failures, last_failed_size;
 static void start_pending_appearance(void);
 
@@ -162,6 +155,28 @@ bool os_wallpaper_read_region(int x, int y, int w, int h, uint16_t *pixels)
     return ok;
 }
 
+bool os_wallpaper_draw_background(void)
+{
+    if (!pixels_mutex) return false;
+    xSemaphoreTake(pixels_mutex, portMAX_DELAY);
+    FILE *f = ready && active_path ? fopen(active_path, "rb") : NULL;
+    bool ok = f != NULL;
+    uint16_t row[OS_LCD_W];
+    if (ok) {
+        for (int y = 0; y < OS_LCD_H; ++y) {
+            if (!read_pixels(f, 0, y, OS_LCD_W, 1, row) ||
+                os_display_blit(0, y, OS_LCD_W, 1, row) != ESP_OK) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if (f) fclose(f);
+    if (!ok) os_display_fill(0x18e5);
+    xSemaphoreGive(pixels_mutex);
+    return ok;
+}
+
 static bool superseded(void)
 {
     return transfer_session && wallpaper_refresh_requested;
@@ -190,10 +205,8 @@ typedef struct {
     size_t limit;
     size_t received;
     size_t next_progress;
-    uint16_t tail;
     esp_err_t error;
     bool retry;
-    bool require_eoi;
 } wallpaper_stream_t;
 
 static int stream_read(wallpaper_stream_t *stream, void *buffer, size_t size)
@@ -216,9 +229,6 @@ static int stream_read(wallpaper_stream_t *stream, void *buffer, size_t size)
         return 0;
     }
     stream->received += n;
-    const uint8_t *bytes = buffer;
-    if (n == 1) stream->tail = (stream->tail << 8) | bytes[0];
-    else if (n >= 2) stream->tail = (bytes[n - 2] << 8) | bytes[n - 1];
     if (stream->received > stream->limit) {
         ESP_LOGE(TAG, "wallpaper exceeded download limit (%u bytes)", (unsigned)stream->limit);
         stream->error = ESP_ERR_INVALID_SIZE;
@@ -230,8 +240,6 @@ static int stream_read(wallpaper_stream_t *stream, void *buffer, size_t size)
     }
     return n;
 }
-
-static esp_err_t decode_jpeg(wallpaper_stream_t *stream, void *pool);
 
 static esp_err_t download_rgb(wallpaper_stream_t *stream)
 {
@@ -255,7 +263,7 @@ static esp_err_t download_rgb(wallpaper_stream_t *stream)
     return err;
 }
 
-static esp_err_t download_attempt(bool system, void *pool, bool *retry)
+static esp_err_t download_attempt(bool big_endian, bool *retry)
 {
     char url[WALLPAPER_URL_CAPACITY], location[WALLPAPER_URL_CAPACITY];
     strlcpy(url, transfer_url, sizeof(url));
@@ -263,7 +271,7 @@ static esp_err_t download_attempt(bool system, void *pool, bool *retry)
         ESP_LOGW(TAG, "wallpaper URL rejected by transport policy");
         return ESP_ERR_INVALID_ARG;
     }
-    size_t limit = system ? SYSTEM_RGB_BYTES : MAX_JPEG_BYTES;
+    size_t limit = SYSTEM_RGB_BYTES;
     int64_t deadline = esp_timer_get_time() + WALLPAPER_ATTEMPT_US;
     for (unsigned redirects = 0; !superseded(); ++redirects) {
         location[0] = 0;
@@ -307,7 +315,7 @@ static esp_err_t download_attempt(bool system, void *pool, bool *retry)
             *retry = status == 408 || status == 429 ||
                      (status >= 500 && status <= 599 && status != 501);
             err = ESP_ERR_INVALID_RESPONSE;
-        } else if (length > (int64_t)limit || (system && length > 0 && length != (int64_t)limit)) {
+        } else if (length > (int64_t)limit || (length > 0 && length != (int64_t)limit)) {
             ESP_LOGW(TAG, "wallpaper response size rejected: content-length=%lld limit=%u",
                      (long long)length, (unsigned)limit);
             err = ESP_ERR_INVALID_SIZE;
@@ -317,20 +325,12 @@ static esp_err_t download_attempt(bool system, void *pool, bool *retry)
                 .deadline = deadline, .next_progress = 64 * 1024,
             };
             ESP_LOGI(TAG, "wallpaper download started; content-length=%lld", (long long)length);
-            esp_err_t output = system ? download_rgb(&stream) : decode_jpeg(&stream, pool);
-            if (output == ESP_ERR_NOT_SUPPORTED) {
-                esp_http_client_cleanup(client);
-                return output;
-            }
-            // The decoder can finish before the HTTP body ends, particularly
-            // when rendering the DC scan of a progressive JPEG.
+            (void)big_endian;
+            esp_err_t output = download_rgb(&stream);
             if (output == ESP_OK) {
                 uint8_t block[1024];
                 while (stream_read(&stream, block, sizeof(block)) > 0) {}
-                if (stream.error == ESP_OK && stream.require_eoi && stream.tail != 0xffd9) {
-                    ESP_LOGW(TAG, "progressive wallpaper does not end with a JPEG EOI marker");
-                    output = ESP_ERR_INVALID_RESPONSE;
-                } else if (stream.error == ESP_OK) {
+                if (stream.error == ESP_OK) {
                     ESP_LOGI(TAG, "wallpaper download complete: %u bytes", (unsigned)stream.received);
                 }
             }
@@ -347,7 +347,7 @@ static esp_err_t download_attempt(bool system, void *pool, bool *retry)
     return ESP_ERR_INVALID_STATE;
 }
 
-static esp_err_t download_wallpaper(bool system)
+static esp_err_t download_wallpaper(bool big_endian)
 {
     for (unsigned attempt = 1; attempt <= WALLPAPER_ATTEMPTS; ++attempt) {
         if (unlink(STAGE_FILE) != 0 && errno != ENOENT) {
@@ -364,18 +364,7 @@ static esp_err_t download_wallpaper(bool system)
                      (unsigned)(capacity - used), (unsigned)used, (unsigned)capacity,
                      (unsigned)SYSTEM_RGB_BYTES);
         unsigned failures_before = atomic_load_explicit(&allocation_failures, memory_order_relaxed);
-        // Reserve the contiguous decoder pool before the TLS handshake
-        // fragments the heap. RGB565 downloads do not need a decoder.
-        void *pool = system ? NULL : heap_caps_malloc(JPEG_POOL_BYTES, MALLOC_CAP_8BIT);
-        esp_err_t err;
-        if (!system && !pool) {
-            ESP_LOGW(TAG, "cannot reserve %u-byte JPEG decode pool", JPEG_POOL_BYTES);
-            err = ESP_ERR_NO_MEM;
-            retry = true;
-        } else {
-            err = download_attempt(system, pool, &retry);
-        }
-        free(pool);
+        esp_err_t err = download_attempt(big_endian, &retry);
         unsigned failures = atomic_load_explicit(&allocation_failures, memory_order_relaxed)
                           - failures_before;
         ESP_LOG_LEVEL(err == ESP_OK ? ESP_LOG_INFO : ESP_LOG_WARN, TAG,
@@ -400,151 +389,8 @@ static esp_err_t download_wallpaper(bool system)
     return ESP_FAIL;
 }
 
-static size_t jpeg_input(JDEC *jd, uint8_t *buf, size_t len)
-{
-    wallpaper_stream_t *stream = jd->device;
-    uint8_t discard[256];
-    size_t received = 0;
-    while (received < len) {
-        size_t want = len - received;
-        if (!buf && want > sizeof(discard)) want = sizeof(discard);
-        int n = stream_read(stream, buf ? buf + received : discard, want);
-        if (!n) break;
-        received += n;
-    }
-    return received;
-}
-
-static void cover_samples(uint16_t *samples, unsigned count, unsigned extent,
-                          unsigned crop, unsigned scale)
-{
-    unsigned step = 1u << scale;
-    unsigned last = (extent >> scale) - 1;
-    for (unsigned i = 0; i < count; ++i) {
-        // Sample destination pixel centers in original image coordinates.
-        // Center the crop before quantizing to the decoder's sample grid.
-        unsigned sample = ((extent - crop) * count + (2 * i + 1) * crop) /
-                          (2 * count * step);
-        samples[i] = sample > last ? last : sample;
-    }
-}
-
-static int jpeg_output(JDEC *jd, void *bitmap, JRECT *rect)
-{
-    (void)jd;
-    if (output_y == OS_LCD_H || source_y[output_y] > rect->bottom) return 1;
-    if (source_y[output_y] < rect->top) return 0;
-
-    const uint16_t *pixels = bitmap;
-    int width = rect->right - rect->left + 1;
-    int rows = rect->bottom - rect->top + 1;
-    if (rows > 16) return 0;
-    if (rect->left == 0) output_x = 0;
-    while (output_x < OS_LCD_W && source_x[output_x] <= rect->right) {
-        int column = source_x[output_x] - rect->left;
-        if (column < 0) return 0;
-        for (int row = 0; row < rows; ++row)
-            tilebuf[row * OS_LCD_W + output_x] = pixels[row * width + column];
-        ++output_x;
-    }
-    // A band holds at most 16 decoded rows, even when upscaling repeats them.
-    // TJpgDec floors the scaled width and skips a zero-width trailing MCU.
-    if (rect->right + 1 == decoded_width) {
-        if (output_x != OS_LCD_W) return 0;
-        while (output_y < OS_LCD_H && source_y[output_y] <= rect->bottom) {
-            int row = source_y[output_y] - rect->top;
-            if (fwrite(tilebuf + row * OS_LCD_W, sizeof(uint16_t), OS_LCD_W,
-                       rgb_out) != OS_LCD_W) {
-                cache_write_failed = true;
-                return 0;
-            }
-            ++output_y;
-        }
-    }
-    return 1;
-}
-
-static esp_err_t decode_jpeg(wallpaper_stream_t *stream, void *pool)
-{
-    size_t heap_before = heap_caps_get_free_size(MALLOC_CAP_8BIT);
-    bool heap_monitoring =
-        heap_caps_monitor_local_minimum_free_size_start() == ESP_OK;
-    JDEC jd;
-    JRESULT rc = jd_prepare(&jd, jpeg_input, pool, JPEG_POOL_BYTES, stream);
-    if (rc != JDR_OK) {
-        if (heap_monitoring) heap_caps_monitor_local_minimum_free_size_stop();
-        if (rc == JDR_PROGRESSIVE) {
-            ESP_LOGW(TAG, "unsupported progressive JPEG scan layout; in EspOS Tether, "
-                     "choose the image and use Save baseline JPEG");
-            return ESP_ERR_NOT_SUPPORTED;
-        }
-        if (rc == JDR_FMT3) {
-            ESP_LOGW(TAG, "unsupported wallpaper image format; in EspOS Tether, "
-                     "choose the image and use Save baseline JPEG");
-            return ESP_ERR_NOT_SUPPORTED;
-        }
-        ESP_LOGE(TAG, "JPEG validation failed: decoder prepare code=%d", (int)rc);
-        return ESP_ERR_INVALID_RESPONSE;
-    }
-    uint8_t scale = 0;
-    unsigned crop = jd.width < jd.height ? jd.width : jd.height;
-    while (scale < 3 && (crop >> (scale + 1)) >= OS_LCD_W) ++scale;
-    if (jd.dc_only && scale != 3) {
-        if (heap_monitoring) heap_caps_monitor_local_minimum_free_size_stop();
-        ESP_LOGW(TAG, "progressive JPEG is too small for 1:8 decoding; in EspOS Tether, "
-                 "choose the image and use Save baseline JPEG");
-        return ESP_ERR_NOT_SUPPORTED;
-    }
-    stream->require_eoi = jd.dc_only;
-    decoded_width = jd.width >> scale;
-    cover_samples(source_x, OS_LCD_W, jd.width, crop, scale);
-    cover_samples(source_y, OS_LCD_H, jd.height, crop, scale);
-    output_y = 0;
-    ESP_LOGI(TAG, "%s JPEG %ux%u scale 1:%u, center crop %ux%u -> %dx%d",
-             jd.dc_only ? "Progressive DC" : "Baseline",
-             jd.width, jd.height, 1u << scale, crop, crop, OS_LCD_W, OS_LCD_H);
-    // Decode into a temporary framebuffer; only publish it after all checks.
-    rgb_out = open_staging(false);
-    if (!rgb_out) {
-        ESP_LOGE(TAG, "wallpaper framebuffer open failed (errno=%d)", errno);
-        if (heap_monitoring) heap_caps_monitor_local_minimum_free_size_stop();
-        return ESP_FAIL;
-    }
-    cache_write_failed = false;
-    int64_t t0 = esp_timer_get_time();
-    rc = jd_decomp(&jd, jpeg_output, scale);
-    int64_t elapsed = esp_timer_get_time() - t0;
-    bool close_failed = fclose(rgb_out) != 0;
-    rgb_out = NULL;
-    size_t heap_minimum = heap_monitoring ?
-        heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT) : 0;
-    size_t heap_after = heap_caps_get_free_size(MALLOC_CAP_8BIT);
-    size_t largest_after = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
-    if (heap_monitoring) heap_caps_monitor_local_minimum_free_size_stop();
-    ESP_LOGI(TAG,
-             "JPEG heap usage: free-before=%u free-after=%u phase-min=%u "
-             "additional-estimated-peak=%u largest-after=%u reserved-pool=%u tile-buffer=%u "
-             "framebuffer-file=%u",
-             (unsigned)heap_before, (unsigned)heap_after,
-             (unsigned)heap_minimum,
-             (unsigned)(heap_before > heap_minimum ? heap_before - heap_minimum : 0),
-             (unsigned)largest_after, JPEG_POOL_BYTES,
-             (unsigned)sizeof(tilebuf), (unsigned)(OS_LCD_W * OS_LCD_H * 2));
-    if (rc != JDR_OK || cache_write_failed || output_y != OS_LCD_H) {
-        ESP_LOGE(TAG, "JPEG decode failed: decoder code=%d rows=%d cache-write-failed=%d",
-                 (int)rc, output_y, cache_write_failed);
-        return cache_write_failed ? ESP_FAIL : ESP_ERR_INVALID_RESPONSE;
-    }
-    if (close_failed) {
-        ESP_LOGE(TAG, "wallpaper framebuffer incomplete or close failed");
-        return ESP_FAIL;
-    }
-    ESP_LOGI(TAG, "JPEG stream decode/crop %lld ms", elapsed / 1000);
-    return ESP_OK;
-}
-
 static void show_wallpaper(FILE *file, const char *path, size_t offset,
-                           bool big_endian, bool session)
+                           bool big_endian, bool session, bool draw_now)
 {
     const char *previous_session = active_session ? active_path : NULL;
     active_path = file ? path : NULL;
@@ -560,13 +406,13 @@ static void show_wallpaper(FILE *file, const char *path, size_t offset,
                 ready = false;
                 break;
             }
-            os_display_blit(0, y, OS_LCD_W, 1, row);
+            if (draw_now) os_display_blit(0, y, OS_LCD_W, 1, row);
         }
     }
     if (file) fclose(file);
     if (previous_session && (!active_path || strcmp(previous_session, active_path)))
         unlink(previous_session);
-    if (!ready) os_display_fill(0x18e5);
+    if (!ready && draw_now) os_display_fill(0x18e5);
     ++wallpaper_generation;
 }
 
@@ -591,11 +437,11 @@ void os_wallpaper_start(void)
     pack_header_t header;
     FILE *f = open_wallpaper(PACK_FILE, &header);
     if (f) {
-        show_wallpaper(f, PACK_FILE, sizeof(header), header.big_endian, false);
+        show_wallpaper(f, PACK_FILE, sizeof(header), header.big_endian, false, true);
         ESP_LOGI(TAG, "restored asset pack wallpaper from LittleFS");
     } else {
         f = open_wallpaper(FACTORY_FILE, NULL);
-        show_wallpaper(f, FACTORY_FILE, 0, true, false);
+        show_wallpaper(f, FACTORY_FILE, 0, true, false, true);
         if (f) ESP_LOGI(TAG, "restored factory wallpaper from LittleFS");
     }
     xSemaphoreGive(pixels_mutex);
@@ -604,6 +450,10 @@ void os_wallpaper_start(void)
 static esp_err_t activate_wallpaper(void)
 {
     bool big_endian = is_rgb565_wallpaper(transfer_url);
+    if (!big_endian) {
+        ESP_LOGW(TAG, "only preprocessed RGB565 wallpaper assets are accepted");
+        return ESP_ERR_NOT_SUPPORTED;
+    }
     pack_header_t header;
     size_t offset = transfer_session ? 0 : sizeof(header);
     esp_err_t err = download_wallpaper(big_endian);
@@ -627,7 +477,11 @@ static esp_err_t activate_wallpaper(void)
     }
     if (transfer_session || !active_session) {
         f = fopen(destination, "rb");
-        show_wallpaper(f, destination, offset, big_endian, transfer_session);
+        // Asset-pack refreshes update the backing wallpaper first. The home
+        // renderer will paint that background and all overlays in one pass,
+        // rather than asynchronously erasing clock/date pixels after boot.
+        show_wallpaper(f, destination, offset, big_endian, transfer_session,
+                       transfer_session);
         if (!ready) {
             xSemaphoreGive(pixels_mutex);
             os_wallpaper_start();
@@ -700,6 +554,7 @@ static void wallpaper_task(void *arg)
 static void appearance_task(void *arg)
 {
     (void)arg;
+    static bool timezone_rules_checked;
     for (;;) {
         taskENTER_CRITICAL(&wallpaper_lock);
         appearance_refresh_requested = false;
@@ -707,6 +562,11 @@ static void appearance_task(void *arg)
         taskEXIT_CRITICAL(&wallpaper_lock);
         while (!os_network_connected())
             vTaskDelay(pdMS_TO_TICKS(1000));
+        if (!timezone_rules_checked) {
+            timezone_rules_checked = true;
+            (void)os_timezone_refresh_rules();
+            (void)os_timezone_apply(config.timezone);
+        }
         ESP_LOGI(TAG, "checking appearance manifest independently of wallpaper");
         xSemaphoreTake(asset_fetch_mutex, portMAX_DELAY);
         bool refreshed = os_appearance_refresh(&config);
