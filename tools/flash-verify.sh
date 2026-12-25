@@ -34,6 +34,12 @@ if [[ "$MODE" == "--dry-run" ]]; then
   exit 0
 fi
 
+if [[ "${ESP_SERIAL_LEASE_HELD:-}" != "1" ]]; then
+  exec "$SCRIPT_DIR/serial-lease.sh" "$PORT" \
+    env ESP_SERIAL_LEASE_HELD=1 "$SCRIPT_DIR/flash-verify.sh" \
+    "$ENV_NAME" "$PORT" --confirm
+fi
+
 if [[ ! -c "$PORT" ]]; then
   printf 'Serial device is missing or is not a character device: %s\n' "$PORT" >&2
   exit 2
